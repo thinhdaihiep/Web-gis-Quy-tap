@@ -169,7 +169,7 @@ export const ALL_LAYER_SCHEMAS: Record<string, LayerSchema> = {
   },
   layer5_nghiep_vu: {
     layerId: 'layer5_nghiep_vu',
-    layerName: 'Lớp nghiệp vụ',
+    layerName: 'Lớp phân tích nghiệp vụ',
     geometryType: 'Point',
     fields: NGHIEP_VU_SCHEMA,
   },

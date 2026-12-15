@@ -373,7 +373,7 @@ export function useVectorFeatures({
           layerConfigs.find((x) => x.name.toLowerCase().includes('nghiệp vụ'));
         return {
           layerId: 'layer5_nghiep_vu',
-          layerName: l?.name || 'Lớp nghiệp vụ',
+          layerName: l?.name || 'Lớp phân tích nghiệp vụ',
           layerColor: l?.color || '#facc15',
         };
       }

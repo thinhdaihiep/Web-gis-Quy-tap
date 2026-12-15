@@ -389,10 +389,19 @@ export function getItemUniqueKey(feat: any): string {
 /**
  * Robust matcher checking if a feature matches targetIdOrKey with strict layer isolation.
  */
-export function isFeatureMatch(feat: any, targetIdOrKey: string | number | null | undefined): boolean {
+export function isFeatureMatch(
+  feat: any,
+  targetIdOrKey: string | number | null | undefined,
+  expectedLayerId?: string
+): boolean {
   if (!targetIdOrKey || !feat) return false;
   const s = String(targetIdOrKey).toLowerCase().trim();
   if (!s) return false;
+
+  const featLayer = String(feat.layerId || 'default').toLowerCase().trim();
+  if (expectedLayerId && featLayer !== expectedLayerId.toLowerCase().trim()) {
+    return false;
+  }
 
   const featKey = getItemUniqueKey(feat).toLowerCase().trim();
   if (featKey === s) return true;
@@ -404,7 +413,6 @@ export function isFeatureMatch(feat: any, targetIdOrKey: string | number | null 
     const matchType = delimiterMatch[2];
     const matchVal = delimiterMatch[3].trim();
 
-    const featLayer = String(feat.layerId || 'default').toLowerCase().trim();
     // If target specifies a layer, feature MUST belong to that exact layer
     if (featLayer !== targetLayer) {
       return false;

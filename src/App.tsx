@@ -32,6 +32,7 @@ import {
   isDemoFeatureId,
   signOutUser,
   getStoredUser,
+  verifyStoredSession,
   getAuthHeaders,
   syncAllCachedDataIfOutdated,
   getCachedMapFeatures,
@@ -60,6 +61,15 @@ export default function App() {
   useEffect(() => {
     const storedUser = getStoredUser();
     setUser(storedUser);
+    if (storedUser) {
+      verifyStoredSession().then((res) => {
+        if (res.unauthorized) {
+          signOutUser();
+          setUser(null);
+          showToast('Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.');
+        }
+      });
+    }
   }, []);
 
   useEffect(() => {
@@ -391,10 +401,12 @@ export default function App() {
 
     // Cập nhật tọa độ con trỏ và markpoint tức thì tại tâm đối tượng
     setCursorLocation({ lat: center.lat, lng: center.lng });
-    setTargetMarkerLocation({ lat: center.lat, lng: center.lng, timestamp: Date.now() });
+    setTargetMarkerLocation({ lat: center.lat, lng: center.lng, timestamp: Date.now(), skipFlyTo: true });
 
-    // Jump nhanh bản đồ để đối tượng vào vị trí trung tâm với mức zoom 13
-    mapInstance.flyTo(center, 13, {
+    // Jump nhanh bản đồ để đối tượng vào vị trí trung tâm (giữ zoom nếu >= 14, nếu < 14 thì zoom lên 14)
+    const currentZoom = mapInstance.getZoom();
+    const targetZoom = currentZoom >= 14 ? currentZoom : 14;
+    mapInstance.flyTo(center, targetZoom, {
       duration: 0.35,
       easeLinearity: 0.25,
     });
@@ -519,7 +531,7 @@ export default function App() {
         } catch (_) {}
 
         setCursorLocation({ lat: center.lat, lng: center.lng });
-        setTargetMarkerLocation({ lat: center.lat, lng: center.lng, timestamp: Date.now() });
+        setTargetMarkerLocation({ lat: center.lat, lng: center.lng, timestamp: Date.now(), skipFlyTo: true });
 
         mapInstance.flyTo(center, targetZoom, {
           duration: 0.8,
@@ -776,6 +788,9 @@ export default function App() {
           onConfigsUpdated: (newNames) => {
             setLayers((prev) => prev.map((l) => (newNames[l.id] ? { ...l, name: newNames[l.id] } : l)));
           },
+          onAliasesUpdated: () => {
+            setAliasVersion((v) => v + 1);
+          },
         });
 
         setSplashStatusText('Đang nạp và định vị bản đồ...');
@@ -788,7 +803,7 @@ export default function App() {
     initSharedDb();
   }, []);
 
-  // Phương án A: Thăm dò phiên bản thông minh qua Global Sync Registry (định kỳ 20s và khi Focus window)
+  // Phương án A: Thăm dò phiên bản thông minh qua Global Sync Registry (định kỳ 10s, khi Focus window hoặc quay lại tab)
   useEffect(() => {
     const runSmartSync = () => {
       syncAllCachedDataIfOutdated({
@@ -801,21 +816,31 @@ export default function App() {
         onConfigsUpdated: (newNames) => {
           setLayers((prev) => prev.map((l) => (newNames[l.id] ? { ...l, name: newNames[l.id] } : l)));
         },
+        onAliasesUpdated: () => {
+          setAliasVersion((v) => v + 1);
+        },
       });
     };
 
-    // Chu kỳ 20 giây một lần
-    const timer = setInterval(runSmartSync, 20000);
+    // Chu kỳ 10 giây một lần
+    const timer = setInterval(runSmartSync, 10000);
 
     // Kích hoạt đối soát tức thì ngay khi người dùng bấm trở lại tab trình duyệt
     const handleFocus = () => {
       runSmartSync();
     };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        runSmartSync();
+      }
+    };
     window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       clearInterval(timer);
       window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, []);
 
@@ -972,13 +997,13 @@ export default function App() {
     setMapFeatures((prev) => {
       const updateMap = new Map<string, GeoJsonFeatureItem>();
       featuresToUpdate.forEach((f) => {
-        updateMap.set(String(f.id), f);
         const uKey = getItemUniqueKey(f);
         if (uKey) updateMap.set(uKey, f);
+        if (!f.layerId && f.id) updateMap.set(String(f.id), f);
       });
 
       const nextList = prev.map((item) => {
-        const found = updateMap.get(String(item.id)) || updateMap.get(getItemUniqueKey(item));
+        const found = updateMap.get(getItemUniqueKey(item)) || (!item.layerId ? updateMap.get(String(item.id)) : undefined);
         return found ? found : item;
       });
 
@@ -1012,6 +1037,8 @@ export default function App() {
     lat: number;
     lng: number;
     timestamp?: number;
+    zoom?: number;
+    skipFlyTo?: boolean;
   } | null>(null);
   const [selectedCRS, setSelectedCRS] = useState<'4326' | '3405' | '3406'>('4326');
   const locationLayerGroupRef = useRef<L.LayerGroup | null>(null);
@@ -1057,14 +1084,57 @@ export default function App() {
   };
 
   const [reloadingLayerId, setReloadingLayerId] = useState<string | null>(null);
+  const [layerCooldowns, setLayerCooldowns] = useState<Record<string, number>>({});
+
+  // Timer 1s đếm ngược cho các lớp đang bị khóa reload 10s
+  useEffect(() => {
+    const hasActive = Object.values(layerCooldowns).some((t) => Number(t) > Date.now());
+    if (!hasActive) return;
+
+    const timer = setInterval(() => {
+      setLayerCooldowns((prev) => {
+        const now = Date.now();
+        let changed = false;
+        const next: Record<string, number> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          const numVal = Number(v);
+          if (numVal > now) {
+            next[k] = numVal;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, 1000);
+
+    return () => clearInterval(timer);
+  }, [layerCooldowns]);
 
   const handleReloadLayer = async (layerId: string) => {
+    // Kiểm tra nếu lớp đang trong thời gian khóa 10s
+    const cooldownEnd = layerCooldowns[layerId] || 0;
+    if (cooldownEnd > Date.now()) {
+      const remainingSec = Math.max(1, Math.ceil((cooldownEnd - Date.now()) / 1000));
+      showToast(`Vui lòng đợi ${remainingSec}s trước khi tải lại`);
+      return;
+    }
+
+    if (reloadingLayerId === layerId) return;
+
     setReloadingLayerId(layerId);
     try {
       const freshFeatures = await loadSharedFeaturesFromFirestore(true);
       if (freshFeatures && Array.isArray(freshFeatures)) {
         setMapFeatures(freshFeatures);
       }
+
+      // Khóa nút reload 10s chống spam sau khi thành công
+      setLayerCooldowns((prev) => ({
+        ...prev,
+        [layerId]: Date.now() + 10000,
+      }));
+
       const targetLayer = layers.find((l) => l.id === layerId);
       const layerName = targetLayer ? targetLayer.name : 'lớp dữ liệu';
       showToast(`Đã làm mới ${layerName}`);
@@ -1416,27 +1486,37 @@ export default function App() {
 
     // 4. Background sync to Firebase asynchronously
     saveSingleFeatureToFirestore(updatedFeat)
-      .then((success) => {
-        if (success) {
+      .then((result) => {
+        if (result.ok) {
           if (syncError && (getItemUniqueKey(syncError.feature) === targetKey || isFeatureMatch(syncError.feature, targetKey))) {
             setSyncError(null);
           }
         } else {
+          const isAuthError = result.status === 401 || result.status === 403;
+          const detailMsg = isAuthError
+            ? 'Phiên đăng nhập đã hết hạn hoặc không hợp lệ. Vui lòng đăng nhập lại để lưu dữ liệu.'
+            : result.error || 'Chưa thể đồng bộ đối tượng lên CSDL Firebase.';
+          if (isAuthError) {
+            signOutUser();
+            setUser(null);
+            setIsLoginModalOpen(true);
+          }
           setSyncError({
             type: 'save',
             feature: updatedFeat,
-            message: 'Chưa thể đồng bộ đối tượng lên CSDL Firebase.',
+            message: detailMsg,
           });
-          showToast('Lưu ý: Chưa đồng bộ được CSDL Firebase.');
+          showToast(`Lưu ý: ${detailMsg}`);
         }
       })
       .catch((err) => {
+        const msg = 'Lỗi kết nối Firebase: ' + (err?.message || 'Lỗi mạng');
         setSyncError({
           type: 'save',
           feature: updatedFeat,
-          message: 'Lỗi kết nối Firebase: ' + (err?.message || 'Lỗi mạng'),
+          message: msg,
         });
-        showToast('Chưa đồng bộ được CSDL Firebase.');
+        showToast(msg);
       });
   };
 
@@ -1457,22 +1537,25 @@ export default function App() {
     originalSelectedFeatureRef.current = null;
   };
 
-  const handleDeleteFeature = (featureId: string) => {
+  const handleDeleteFeature = (featureIdOrKey: string, explicitLayerId?: string) => {
     const targetFeat = mapFeatures.find(
-      (f) => getItemUniqueKey(f) === featureId || isFeatureMatch(f, featureId) || String(f.id) === String(featureId)
+      (f) =>
+        getItemUniqueKey(f) === featureIdOrKey ||
+        isFeatureMatch(f, featureIdOrKey, explicitLayerId) ||
+        (!explicitLayerId && String(f.id) === String(featureIdOrKey))
     );
 
-    const targetKey = targetFeat ? getItemUniqueKey(targetFeat) : featureId;
+    const targetKey = targetFeat ? getItemUniqueKey(targetFeat) : featureIdOrKey;
     const targetObjId = targetFeat ? extractObjectId(targetFeat) : undefined;
-    const targetLayerId = targetFeat?.layerId;
+    const targetLayerId = targetFeat?.layerId || explicitLayerId;
+    const rawId = targetFeat?.id ? String(targetFeat.id) : featureIdOrKey;
 
-    // 1. Immediate local removal
+    // 1. Immediate local removal (strictly scoped by layerId / uniqueKey)
     setMapFeatures((prev) => {
       const updated = prev.filter(
         (f) =>
           getItemUniqueKey(f) !== targetKey &&
-          !isFeatureMatch(f, targetKey) &&
-          String(f.id) !== String(featureId)
+          !isFeatureMatch(f, targetKey, targetLayerId)
       );
       try {
         localStorage.setItem('gis_local_map_features', JSON.stringify(updated));
@@ -1483,8 +1566,7 @@ export default function App() {
     if (
       selectedFeature &&
       (getItemUniqueKey(selectedFeature) === targetKey ||
-        isFeatureMatch(selectedFeature, targetKey) ||
-        String(selectedFeature.id) === String(featureId))
+        isFeatureMatch(selectedFeature, targetKey, targetLayerId))
     ) {
       setSelectedFeature(null);
       setIsAttributePaneOpen(false);
@@ -1495,7 +1577,7 @@ export default function App() {
 
     // 2. Background sync delete to Firebase with full identifiers
     deleteFeatureFromFirestore({
-      id: featureId,
+      id: rawId,
       layerId: targetLayerId,
       objectId: targetObjId,
       uniqueKey: targetKey,
@@ -1504,9 +1586,8 @@ export default function App() {
         if (success) {
           if (
             syncError &&
-            (syncError.feature.id === featureId ||
-              getItemUniqueKey(syncError.feature) === targetKey ||
-              isFeatureMatch(syncError.feature, targetKey))
+            (getItemUniqueKey(syncError.feature) === targetKey ||
+              isFeatureMatch(syncError.feature, targetKey, targetLayerId))
           ) {
             setSyncError(null);
           }
@@ -1534,15 +1615,26 @@ export default function App() {
     if (!syncError) return;
     showToast('Đang thử đồng bộ lại với Firebase...');
     if (syncError.type === 'save') {
-      const success = await saveSingleFeatureToFirestore(syncError.feature);
-      if (success) {
+      const result = await saveSingleFeatureToFirestore(syncError.feature);
+      if (result.ok) {
         setSyncError(null);
         showToast('Thử lại thành công! CSDL Firebase đã được cập nhật.');
       } else {
-        showToast('Thử lại thất bại. Vui lòng kiểm tra lại kết nối mạng!');
+        const isAuthError = result.status === 401 || result.status === 403;
+        if (isAuthError) {
+          signOutUser();
+          setUser(null);
+          setIsLoginModalOpen(true);
+        }
+        showToast(result.error || 'Thử lại thất bại. Vui lòng kiểm tra lại kết nối mạng!');
       }
     } else if (syncError.type === 'delete') {
-      const success = await deleteFeatureFromFirestore(syncError.feature.id);
+      const success = await deleteFeatureFromFirestore({
+        id: syncError.feature.id,
+        layerId: syncError.feature.layerId,
+        objectId: extractObjectId(syncError.feature),
+        uniqueKey: getItemUniqueKey(syncError.feature),
+      });
       if (success) {
         setSyncError(null);
         showToast('Thử lại xóa trên Firebase thành công!');
@@ -1555,12 +1647,19 @@ export default function App() {
   const handleReloadFailedSync = async () => {
     if (!syncError) return;
     showToast('Đang khôi phục dữ liệu gốc từ CSDL Firebase...');
+    const syncKey = getItemUniqueKey(syncError.feature);
+    const syncLayer = syncError.feature.layerId;
     try {
-      const freshFeature = await fetchSingleFeatureFromFirestore(syncError.feature.id);
+      const freshFeature = await fetchSingleFeatureFromFirestore(
+        syncError.feature.id,
+        syncLayer,
+        syncKey
+      );
       if (freshFeature) {
         setMapFeatures((prev) => {
+          const freshKey = getItemUniqueKey(freshFeature);
           const idx = prev.findIndex(
-            (f) => String(f.id) === String(syncError.feature.id) || getItemUniqueKey(f) === getItemUniqueKey(freshFeature)
+            (f) => getItemUniqueKey(f) === syncKey || getItemUniqueKey(f) === freshKey
           );
           let updatedList: GeoJsonFeatureItem[];
           if (idx >= 0) {
@@ -1581,13 +1680,15 @@ export default function App() {
       } else {
         if (syncError.type === 'save') {
           setMapFeatures((prev) => {
-            const updatedList = prev.filter((f) => String(f.id) !== String(syncError.feature.id));
+            const updatedList = prev.filter(
+              (f) => getItemUniqueKey(f) !== syncKey && !isFeatureMatch(f, syncKey, syncLayer)
+            );
             try {
               localStorage.setItem('gis_local_map_features', JSON.stringify(updatedList));
             } catch (e) {}
             return updatedList;
           });
-          if (selectedFeature && String(selectedFeature.id) === String(syncError.feature.id)) {
+          if (selectedFeature && (getItemUniqueKey(selectedFeature) === syncKey || isFeatureMatch(selectedFeature, syncKey, syncLayer))) {
             setSelectedFeature(null);
             setIsAttributePaneOpen(false);
           }
@@ -1736,8 +1837,8 @@ export default function App() {
 
     // 2. Background sync
     saveSingleFeatureToFirestore(featureToSave)
-      .then((success) => {
-        if (success) {
+      .then((result) => {
+        if (result.ok) {
           if (
             syncError &&
             (syncError.feature.id === featureToSave.id ||
@@ -1747,10 +1848,16 @@ export default function App() {
             setSyncError(null);
           }
         } else {
+          const isAuthError = result.status === 401 || result.status === 403;
+          if (isAuthError) {
+            signOutUser();
+            setUser(null);
+            setIsLoginModalOpen(true);
+          }
           setSyncError({
             type: 'save',
             feature: featureToSave,
-            message: `Chưa thể đồng bộ đối tượng ${modeName} lên CSDL Firebase.`,
+            message: result.error || `Chưa thể đồng bộ đối tượng ${modeName} lên CSDL Firebase.`,
           });
         }
       })
@@ -1883,6 +1990,7 @@ export default function App() {
               onToggleGroupVisibility={handleToggleLayerGroupVisibility}
               onReloadLayer={handleReloadLayer}
               reloadingLayerId={reloadingLayerId}
+              layerCooldowns={layerCooldowns}
               currentRole={effectiveRole}
               onClose={() => {
                 setIsLeftSidebarOpen(false);
@@ -1944,7 +2052,7 @@ export default function App() {
             }}
             onDiscardSelection={handleDiscardSelection}
             onDeleteSelected={() => {
-              if (selectedFeature) handleDeleteFeature(selectedFeature.id);
+              if (selectedFeature) handleDeleteFeature(getItemUniqueKey(selectedFeature), selectedFeature.layerId);
             }}
             pendingNextFeature={pendingNextFeature}
             onConfirmPendingSave={handleConfirmPendingSave}
@@ -2212,7 +2320,7 @@ export default function App() {
           </div>
           
           <p className="text-[12px] text-slate-300 leading-snug">
-            Thao tác <strong className="text-amber-200">{syncError.type === 'save' ? 'Lưu' : 'Xóa'}</strong> đối tượng <b className="text-white">{syncError.feature.name || getFeatureDisplayCode(syncError.feature)}</b> đã hoàn thành nhưng gặp sự cố kết nối Firebase.
+            Thao tác <strong className="text-amber-200">{syncError.type === 'save' ? 'Lưu' : 'Xóa'}</strong> đối tượng <b className="text-white">{syncError.feature.name || getFeatureDisplayCode(syncError.feature)}</b> chưa đồng bộ được: <span className="text-amber-300">{syncError.message}</span>
           </p>
 
           <div className="flex items-center justify-end gap-2 pt-1">

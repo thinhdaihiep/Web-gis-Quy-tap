@@ -12,6 +12,7 @@ interface LeftSidebarProps {
   onZoomToLayer?: (layerId: string) => void;
   onReloadLayer?: (layerId: string) => Promise<void> | void;
   reloadingLayerId?: string | null;
+  layerCooldowns?: Record<string, number>;
   currentRole: UserRole;
   onClose?: () => void;
 }
@@ -23,6 +24,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onToggleGroupVisibility,
   onReloadLayer,
   reloadingLayerId,
+  layerCooldowns,
   currentRole,
   onClose,
 }) => {
@@ -118,8 +120,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         isSearchArea &&
         (fLayerLower.includes('tim_kiem') ||
           fLayerLower.includes('quy_tap') ||
-          f.type === 'Polygon' ||
-          f.type === 'MultiPolygon')
+          (!fLayerLower && (f.type === 'Polygon' || f.type === 'MultiPolygon')))
       )
         return true;
       if (isBattle && fLayerLower.includes('tran_danh')) return true;
@@ -198,22 +199,50 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
           {/* Action buttons: Reload & Info (pure icons) */}
           <div className="flex items-center gap-0.5">
-            <button
-              type="button"
-              disabled={reloadingLayerId === layer.id}
-              onClick={(e) => {
-                e.stopPropagation();
-                onReloadLayer?.(layer.id);
-              }}
-              className={`p-1 rounded transition cursor-pointer shrink-0 ${
-                reloadingLayerId === layer.id
-                  ? 'text-blue-600 bg-blue-50'
-                  : 'text-slate-400 hover:text-blue-600 hover:bg-blue-50'
-              }`}
-              title="Tải lại lớp"
-            >
-              <RotateCw className={`w-3.5 h-3.5 ${reloadingLayerId === layer.id ? 'animate-spin text-blue-600' : ''}`} />
-            </button>
+            {(() => {
+              const cooldownEnd = layerCooldowns?.[layer.id] || 0;
+              const isCooldown = cooldownEnd > Date.now();
+              const remainingSec = isCooldown ? Math.max(1, Math.ceil((cooldownEnd - Date.now()) / 1000)) : 0;
+              const isReloading = reloadingLayerId === layer.id;
+
+              return (
+                <button
+                  type="button"
+                  disabled={isReloading || isCooldown}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!isReloading && !isCooldown) {
+                      onReloadLayer?.(layer.id);
+                    }
+                  }}
+                  className={`p-1 rounded transition shrink-0 inline-flex items-center gap-0.5 ${
+                    isReloading
+                      ? 'text-blue-600 bg-blue-50 cursor-wait'
+                      : isCooldown
+                      ? 'text-slate-300 bg-slate-100/60 cursor-not-allowed'
+                      : 'text-slate-400 hover:text-blue-600 hover:bg-blue-50 cursor-pointer'
+                  }`}
+                  title={
+                    isCooldown
+                      ? `Khóa ${remainingSec}s chống tải liên tục`
+                      : isReloading
+                      ? 'Đang tải lại...'
+                      : 'Tải lại lớp'
+                  }
+                >
+                  <RotateCw
+                    className={`w-3.5 h-3.5 ${
+                      isReloading ? 'animate-spin text-blue-600' : isCooldown ? 'text-slate-300' : ''
+                    }`}
+                  />
+                  {isCooldown && (
+                    <span className="text-[10px] font-mono font-semibold text-slate-400 leading-none">
+                      {remainingSec}s
+                    </span>
+                  )}
+                </button>
+              );
+            })()}
 
             <button
               type="button"

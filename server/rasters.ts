@@ -8,7 +8,7 @@ import proj4 from 'proj4';
 import { adminApp, adminDb } from './firebaseAdmin';
 import { getStorage as getAdminStorage } from 'firebase-admin/storage';
 import { requireEditorOrAdmin } from './auth';
-import { bumpSyncVersion } from './sync';
+import { bumpSyncVersion, onSyncVersionChanged } from './sync';
 
 // Server-side cache directory for downloaded raster files
 export const RASTER_CACHE_DIR = path.join('/tmp', 'raster_cache');
@@ -74,6 +74,12 @@ export function invalidateRasterLayersCache() {
 }
 
 export function registerRasterRoutes(app: express.Express) {
+  onSyncVersionChanged((prev, next) => {
+    if (prev && next.rasterVersion !== prev.rasterVersion) {
+      invalidateRasterLayersCache();
+    }
+  });
+
   // GET cached raster layers (Read-through server RAM cache with ETag & 304 support via Admin SDK)
   app.get('/api/raster-layers', async (req, res) => {
     try {
@@ -83,7 +89,7 @@ export function registerRasterRoutes(app: express.Express) {
         if (clientEtag && clientEtag === cachedRasterLayersResponse.etag) {
           return res.status(304).end();
         }
-        res.setHeader('Cache-Control', 'public, no-cache');
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
         res.setHeader('ETag', cachedRasterLayersResponse.etag);
         return res.json(cachedRasterLayersResponse.payload);
       }
@@ -143,7 +149,7 @@ export function registerRasterRoutes(app: express.Express) {
         return res.status(304).end();
       }
 
-      res.setHeader('Cache-Control', 'public, no-cache');
+      res.setHeader('Cache-Control', isFresh ? 'no-store, no-cache, must-revalidate, private' : 'no-cache, must-revalidate');
       res.setHeader('ETag', etag);
       return res.json(payload);
     } catch (e: any) {

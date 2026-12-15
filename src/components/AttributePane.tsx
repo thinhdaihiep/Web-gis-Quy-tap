@@ -18,6 +18,7 @@ import { getFieldAlias, sortPropertyRows, isFieldHidden, getFeatureDisplayCode }
 import { isDateField, formatDateForDisplay, toHtmlDateInputValue, parseDateInputToStorageValue } from '../utils/dateFormatter';
 import { getSchemaForLayer, sanitizePropertiesForLayer } from '../FieldSchema';
 import { cleanShapeProperties, isShapeProperty } from '../utils/shapeFieldUtils';
+import { getAuthHeaders } from '../firebaseService';
 
 interface AttributePaneProps {
   feature: GeoJsonFeatureItem | null;
@@ -257,7 +258,7 @@ export const AttributePane: React.FC<AttributePaneProps> = ({
 
           const res = await fetch('/api/battles/upload-hoso', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getAuthHeaders(),
             body: JSON.stringify({
               fileName: file.name,
               fileBase64: base64Data,

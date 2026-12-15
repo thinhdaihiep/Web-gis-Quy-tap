@@ -126,9 +126,10 @@ export const SearchPane: React.FC<SearchPaneProps> = ({
 
   // 1. Thực thi tìm kiếm cho Tab Dữ liệu GIS
   const executeDataSearch = useCallback(
-    (queryToSearch?: string) => {
+    (queryToSearch?: string, layerFilterToSearch?: string) => {
       const q = (queryToSearch !== undefined ? queryToSearch : inputText).trim();
-      if (!q) return;
+      const activeLayer = layerFilterToSearch !== undefined ? layerFilterToSearch : selectedLayerFilter;
+      if (!q && activeLayer === 'all') return;
 
       setIsSearchingData(true);
       setTimeout(() => {
@@ -137,7 +138,7 @@ export const SearchPane: React.FC<SearchPaneProps> = ({
         setIsSearchingData(false);
       }, 150);
     },
-    [inputText]
+    [inputText, selectedLayerFilter]
   );
 
   // 2. Thực thi tìm kiếm cho Tab Bản đồ OSM
@@ -253,7 +254,10 @@ export const SearchPane: React.FC<SearchPaneProps> = ({
   const handleDataLayerFilterChange = (layerId: string) => {
     setSelectedLayerFilter(layerId);
     if (inputText.trim()) {
-      executeDataSearch(inputText.trim());
+      executeDataSearch(inputText.trim(), layerId);
+    } else if (layerId === 'all' && hasDataSearched && !appliedDataQuery) {
+      setHasDataSearched(false);
+      setAppliedDataQuery('');
     }
   };
 
@@ -269,7 +273,8 @@ export const SearchPane: React.FC<SearchPaneProps> = ({
 
   // Lọc danh sách Tab 1 (Dữ liệu GIS)
   const filteredFeatures = useMemo(() => {
-    if (!hasDataSearched || !appliedDataQuery) return [];
+    if (!hasDataSearched) return [];
+    if (!appliedDataQuery && selectedLayerFilter === 'all') return [];
 
     return features.filter((feat) => {
       if (selectedLayerFilter !== 'all' && feat.layerId !== selectedLayerFilter) {
@@ -277,6 +282,7 @@ export const SearchPane: React.FC<SearchPaneProps> = ({
       }
 
       const q = appliedDataQuery.toLowerCase();
+      if (!q) return true;
       const displayName = getFeatureDisplayName(feat).toLowerCase();
       if (displayName.includes(q)) return true;
       if (feat.code && feat.code.toLowerCase().includes(q)) return true;
@@ -524,7 +530,11 @@ export const SearchPane: React.FC<SearchPaneProps> = ({
             ) : filteredFeatures.length === 0 ? (
               <div className="p-8 text-center text-slate-500 text-xs flex flex-col items-center gap-2">
                 <Search className="w-8 h-8 stroke-1 text-slate-600 opacity-60" />
-                <p>Không tìm thấy đối tượng nào phù hợp với từ khóa "{appliedDataQuery}".</p>
+                <p>
+                  {appliedDataQuery
+                    ? `Không tìm thấy đối tượng nào phù hợp với từ khóa "${appliedDataQuery}".`
+                    : 'Lớp dữ liệu này hiện chưa có đối tượng nào.'}
+                </p>
                 <button
                   onClick={handleClearSearch}
                   className="mt-1 px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] rounded border border-slate-700 transition cursor-pointer"

@@ -4,7 +4,7 @@ import fs from 'fs';
 import crypto from 'crypto';
 import { adminDb } from './firebaseAdmin';
 import { requireEditorOrAdmin } from './auth';
-import { bumpSyncVersion } from './sync';
+import { bumpSyncVersion, onSyncVersionChanged } from './sync';
 
 // Server-side cache directory for commune spatial index snapshot
 export const COMMUNES_CACHE_DIR = path.join('/tmp', 'communes_cache');
@@ -47,6 +47,8 @@ let cachedCommuneChunksResponse: {
   etag: string;
   updatedAt: number;
 } | null = null;
+
+let lastLocallyBumpedCommunesVersion = 0;
 
 export function invalidateCommuneChunksCache() {
   cachedCommuneChunksResponse = null;
@@ -241,8 +243,25 @@ export async function ensureCommunesIndexInitialized(forceReload = false): Promi
 }
 
 export function registerCommuneRoutes(app: express.Express) {
-  // Batch Upload via Admin SDK
-  app.post('/api/communes/batch', express.json({ limit: '100mb' }), requireEditorOrAdmin, async (req, res) => {
+  onSyncVersionChanged((prev, next) => {
+    if (
+      prev &&
+      next.communesVersion !== prev.communesVersion &&
+      next.communesVersion !== lastLocallyBumpedCommunesVersion
+    ) {
+      cachedCommuneChunksResponse = null;
+      serverCommunesIndex = null;
+      serverCommuneLookupCache.clear();
+      try {
+        if (fs.existsSync(COMMUNES_SPATIAL_INDEX_FILE)) {
+          fs.unlinkSync(COMMUNES_SPATIAL_INDEX_FILE);
+        }
+      } catch (_) {}
+    }
+  });
+
+  // Batch Upload via Admin SDK (Authenticate first, then parse up to 100MB for commune boundaries)
+  app.post('/api/communes/batch', requireEditorOrAdmin, express.json({ limit: '100mb' }), async (req, res) => {
     try {
       if (!adminDb) {
         return res.status(500).json({ error: 'Firebase Admin SDK not initialized' });
@@ -292,7 +311,8 @@ export function registerCommuneRoutes(app: express.Express) {
           fs.unlinkSync(COMMUNES_SPATIAL_INDEX_FILE);
         }
       } catch (_) {}
-      await bumpSyncVersion('communes');
+      const newCommunesVer = await bumpSyncVersion('communes');
+      lastLocallyBumpedCommunesVersion = newCommunesVer;
       ensureCommunesIndexInitialized(true).catch(() => {});
 
       return res.json({ success: true, count: chunks?.length || 0 });
@@ -319,12 +339,13 @@ export function registerCommuneRoutes(app: express.Express) {
   // Chunks
   app.get('/api/communes/chunks', async (req, res) => {
     try {
-      if (cachedCommuneChunksResponse) {
+      const isFresh = req.query.fresh === '1' || req.query.fresh === 'true';
+      if (!isFresh && cachedCommuneChunksResponse) {
         const clientEtag = req.headers['if-none-match'];
         if (clientEtag && clientEtag === cachedCommuneChunksResponse.etag) {
           return res.status(304).end();
         }
-        res.setHeader('Cache-Control', 'public, no-cache');
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
         res.setHeader('ETag', cachedCommuneChunksResponse.etag);
         return res.json(cachedCommuneChunksResponse.payload);
       }
@@ -350,11 +371,11 @@ export function registerCommuneRoutes(app: express.Express) {
       };
 
       const clientEtag = req.headers['if-none-match'];
-      if (clientEtag && clientEtag === etag) {
+      if (!isFresh && clientEtag && clientEtag === etag) {
         return res.status(304).end();
       }
 
-      res.setHeader('Cache-Control', 'public, no-cache');
+      res.setHeader('Cache-Control', isFresh ? 'no-store, no-cache, must-revalidate, private' : 'no-cache, must-revalidate');
       res.setHeader('ETag', etag);
       return res.json(payload);
     } catch (e: any) {
@@ -453,6 +474,8 @@ export function registerCommuneRoutes(app: express.Express) {
           fs.unlinkSync(COMMUNES_SPATIAL_INDEX_FILE);
         } catch (_) {}
       }
+      const newCommunesVer = await bumpSyncVersion('communes');
+      lastLocallyBumpedCommunesVersion = newCommunesVer;
       ensureCommunesIndexInitialized(true).catch(() => {});
       return res.json({ success: true, message: 'Đã xóa bộ đệm đĩa và RAM của dữ liệu xã' });
     } catch (err: any) {

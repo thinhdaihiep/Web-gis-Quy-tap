@@ -3,7 +3,7 @@ import crypto from 'crypto';
 import { adminDb } from './firebaseAdmin';
 import { FieldValue } from 'firebase-admin/firestore';
 import { requireEditorOrAdmin, requireAdmin, activeSessions, verifySignedToken } from './auth';
-import { bumpSyncVersion } from './sync';
+import { bumpSyncVersion, onSyncVersionChanged } from './sync';
 import { invalidateFeaturesResponseCache } from './features';
 import { invalidateRasterLayersCache } from './rasters';
 import { invalidateCommuneChunksCache } from './communes';
@@ -55,15 +55,25 @@ function maskPhoneNumber(phone?: string): string {
 }
 
 export function registerOtherRoutes(app: express.Express) {
+  onSyncVersionChanged((prev, next) => {
+    if (prev && next.configsVersion !== prev.configsVersion) {
+      cachedLayerConfigsResponse = null;
+    }
+    if (prev && next.aliasesVersion !== prev.aliasesVersion) {
+      cachedAliasesResponse = null;
+    }
+  });
+
   // GET cached layer configurations via Admin SDK
   app.get('/api/layers/configs', async (req, res) => {
     try {
-      if (cachedLayerConfigsResponse) {
+      const isFresh = req.query.fresh === '1';
+      if (!isFresh && cachedLayerConfigsResponse) {
         const clientEtag = req.headers['if-none-match'];
         if (clientEtag && clientEtag === cachedLayerConfigsResponse.etag) {
           return res.status(304).end();
         }
-        res.setHeader('Cache-Control', 'public, no-cache');
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
         res.setHeader('ETag', cachedLayerConfigsResponse.etag);
         return res.json(cachedLayerConfigsResponse.payload);
       }
@@ -76,11 +86,11 @@ export function registerOtherRoutes(app: express.Express) {
       cachedLayerConfigsResponse = { payload, etag, updatedAt: Date.now() };
 
       const clientEtag = req.headers['if-none-match'];
-      if (clientEtag && clientEtag === etag) {
+      if (!isFresh && clientEtag && clientEtag === etag) {
         return res.status(304).end();
       }
 
-      res.setHeader('Cache-Control', 'public, no-cache');
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
       res.setHeader('ETag', etag);
       return res.json(payload);
     } catch (e: any) {
@@ -92,12 +102,13 @@ export function registerOtherRoutes(app: express.Express) {
   // GET cached field aliases via Admin SDK
   app.get('/api/aliases', async (req, res) => {
     try {
-      if (cachedAliasesResponse) {
+      const isFresh = req.query.fresh === '1';
+      if (!isFresh && cachedAliasesResponse) {
         const clientEtag = req.headers['if-none-match'];
         if (clientEtag && clientEtag === cachedAliasesResponse.etag) {
           return res.status(304).end();
         }
-        res.setHeader('Cache-Control', 'public, no-cache');
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
         res.setHeader('ETag', cachedAliasesResponse.etag);
         return res.json(cachedAliasesResponse.payload);
       }
@@ -113,11 +124,11 @@ export function registerOtherRoutes(app: express.Express) {
       cachedAliasesResponse = { payload, etag, updatedAt: Date.now() };
 
       const clientEtag = req.headers['if-none-match'];
-      if (clientEtag && clientEtag === etag) {
+      if (!isFresh && clientEtag && clientEtag === etag) {
         return res.status(304).end();
       }
 
-      res.setHeader('Cache-Control', 'public, no-cache');
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
       res.setHeader('ETag', etag);
       return res.json(payload);
     } catch (e: any) {

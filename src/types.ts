@@ -58,7 +58,7 @@ export const DEFAULT_LAYERS: LayerConfig[] = [
   },
   {
     id: 'layer5_nghiep_vu',
-    name: 'Lớp nghiệp vụ',
+    name: 'Lớp phân tích nghiệp vụ',
     type: 'mixed',
     visible: true,
     color: '#facc15',

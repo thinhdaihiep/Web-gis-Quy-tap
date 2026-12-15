@@ -15,10 +15,11 @@ import {
   Loader2,
   AlertTriangle,
 } from 'lucide-react';
-import { getFieldAlias, sortPropertyRows, isFieldHidden, getFeatureDisplayCode } from '../fieldAlias';
+import { getFieldAlias, sortPropertyRows, isFieldHidden, getFeatureDisplayCode, getItemUniqueKey } from '../fieldAlias';
 import { cleanShapeProperties, isShapeProperty } from '../utils/shapeFieldUtils';
 import { isDateField, formatDateForDisplay, toHtmlDateInputValue, parseDateInputToStorageValue } from '../utils/dateFormatter';
 import { sanitizePropertiesForLayer } from '../FieldSchema';
+import { getAuthHeaders } from '../firebaseService';
 
 interface FeatureEditModalProps {
   isOpen: boolean;
@@ -372,7 +373,7 @@ export const FeatureEditModal: React.FC<FeatureEditModalProps> = ({
 
           const res = await fetch('/api/battles/upload-hoso', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getAuthHeaders(),
             body: JSON.stringify({
               fileName: file.name,
               fileBase64: base64Data,
@@ -859,7 +860,7 @@ export const FeatureEditModal: React.FC<FeatureEditModalProps> = ({
                 type="button"
                 onClick={() => {
                   if (confirm('Bạn có chắc chắn muốn xóa đối tượng này?')) {
-                    onDelete(feature.id!);
+                    onDelete(getItemUniqueKey(feature));
                     onClose();
                   }
                 }}

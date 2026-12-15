@@ -379,6 +379,24 @@ export function registerAuthRoutes(app: express.Express) {
     res.json({ success: true });
   });
 
+  // Verify active session token
+  app.get('/api/auth/verify', (req, res) => {
+    const token = (req.headers['x-session-token'] || req.headers['x-admin-token']) as string;
+    if (!token) {
+      return res.status(401).json({ valid: false, error: 'Unauthorized: Thiếu mã phiên đăng nhập' });
+    }
+    if (isTokenRevoked(token)) {
+      return res.status(401).json({ valid: false, error: 'Unauthorized: Phiên đăng nhập đã kết thúc' });
+    }
+    const session = activeSessions.get(token) || verifySignedToken(token);
+    if (!session) {
+      return res.status(401).json({ valid: false, error: 'Unauthorized: Phiên đăng nhập không hợp lệ hoặc đã hết hạn' });
+    }
+    activeSessions.set(token, session);
+    if (session.role === 'admin') activeAdminSessions.add(token);
+    return res.json({ valid: true, user: session });
+  });
+
   // Create user
   app.post('/api/users', requireAdmin, async (req, res) => {
     try {

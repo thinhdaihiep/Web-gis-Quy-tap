@@ -2,12 +2,15 @@ import express from 'express';
 import crypto from 'crypto';
 import { adminDb } from './firebaseAdmin';
 import { requireEditorOrAdmin } from './auth';
-import { bumpSyncVersion, getSyncRegistry } from './sync';
+import { bumpSyncVersion, getSyncRegistry, onSyncVersionChanged } from './sync';
 
 export function cleanShapePropertiesServer(props: Record<string, any> | undefined | null): Record<string, any> {
   if (!props || typeof props !== 'object') return {};
   const cleaned: Record<string, any> = {};
   for (const [k, v] of Object.entries(props)) {
+    if (!k || k.trim() === '' || v === undefined) {
+      continue;
+    }
     const norm = k.toLowerCase().replace(/[^a-z0-9]/g, '');
     if (
       norm === 'shapearea' ||
@@ -50,9 +53,6 @@ export function getServerFeatureUniqueKey(feat: any): string {
 
   const idStr = feat.id !== undefined && feat.id !== null ? String(feat.id).toLowerCase().trim() : '';
   if (idStr !== '') {
-    if (idStr.startsWith(String(layerId).toLowerCase() + '_')) {
-      return idStr;
-    }
     return `${layerId}_id_${idStr}`;
   }
 
@@ -72,7 +72,7 @@ export const inMemoryDeletedKeys = new Set<string>();
 
 interface FeatureChangeRecord {
   version: number;
-  type: 'upsert' | 'delete';
+  type: 'upsert' | 'delete' | 'reset';
   key: string;
   id?: string;
   feature?: any;
@@ -82,16 +82,41 @@ const featureChangeHistory: FeatureChangeRecord[] = [];
 const MAX_CHANGE_HISTORY = 1000;
 
 let isFeatureStoreInitialized = false;
+let loadedFeaturesVersion = 0;
+let historyBaseVersion = 0;
+let localFeatureBumpDepth = 0;
 let featureStoreInitPromise: Promise<void> | null = null;
-let cachedFeaturesAllPayload: { features: any[] } | null = null;
+let cachedFeaturesAllPayload: { features: any[]; version: number } | null = null;
 let cachedFeaturesAllEtag: string = '';
 
-export function invalidateFeaturesResponseCache() {
+export function invalidateFeaturesResponseCache(keepInMemoryStore = false) {
   cachedFeaturesAllPayload = null;
   cachedFeaturesAllEtag = '';
+  if (!keepInMemoryStore) {
+    isFeatureStoreInitialized = false;
+    loadedFeaturesVersion = 0;
+    featureStoreInitPromise = null;
+  }
 }
 
-function recordFeatureChange(type: 'upsert' | 'delete', key: string, feature?: any, currentVersion: number = 1) {
+function recordFeatureChange(
+  type: 'upsert' | 'delete' | 'reset',
+  key: string,
+  feature?: any,
+  currentVersion: number = 1
+) {
+  if (type === 'reset') {
+    featureChangeHistory.length = 0;
+    historyBaseVersion = currentVersion;
+    featureChangeHistory.push({
+      version: currentVersion,
+      type: 'reset',
+      key: key.toLowerCase(),
+      timestamp: new Date().toISOString(),
+    });
+    return;
+  }
+
   featureChangeHistory.push({
     version: currentVersion,
     type,
@@ -101,18 +126,33 @@ function recordFeatureChange(type: 'upsert' | 'delete', key: string, feature?: a
     timestamp: new Date().toISOString(),
   });
   if (featureChangeHistory.length > MAX_CHANGE_HISTORY) {
-    featureChangeHistory.shift();
+    const removed = featureChangeHistory.shift();
+    if (removed && removed.version > historyBaseVersion) {
+      historyBaseVersion = removed.version;
+    }
   }
 }
 
-export async function ensureFeatureStoreInitialized(): Promise<void> {
-  if (isFeatureStoreInitialized) return;
+export async function ensureFeatureStoreInitialized(forceReload = false): Promise<void> {
+  if (!forceReload && isFeatureStoreInitialized) {
+    const reg = await getSyncRegistry();
+    if (reg.featuresVersion === loadedFeaturesVersion) {
+      return;
+    }
+    console.log(
+      `[FeatureStore] Phát hiện featuresVersion thay đổi (${loadedFeaturesVersion} -> ${reg.featuresVersion}), nạp lại từ Firestore...`
+    );
+    invalidateFeaturesResponseCache(false);
+  }
   if (featureStoreInitPromise) return featureStoreInitPromise;
 
   featureStoreInitPromise = (async () => {
     try {
       if (!adminDb) return;
-      console.log('[FeatureStore] Đang khởi tạo In-Memory Store từ Firestore (Một lần duy nhất)...');
+      const syncRegBefore = await getSyncRegistry(forceReload);
+      console.log('[FeatureStore] Đang nạp lại In-Memory Store từ Firestore...');
+      inMemoryDeletedKeys.clear();
+      inMemoryFeatureMap.clear();
 
       // 1. Đọc danh sách đã xóa
       try {
@@ -133,15 +173,21 @@ export async function ensureFeatureStoreInitialized(): Promise<void> {
               if (Array.isArray(list)) {
                 list.forEach((item: any) => {
                   if (item) {
+                    const fLayer = String(item.layerId || 'default').toLowerCase().trim();
                     const uniqueKey = getServerFeatureUniqueKey(item);
                     const lowerKey = uniqueKey.toLowerCase();
-                    const lowerId = String(item.id || '').toLowerCase();
-                    const lowerObjId = String(item.properties?.OBJECTID || '').toLowerCase();
-                    if (
-                      !inMemoryDeletedKeys.has(lowerKey) &&
-                      !inMemoryDeletedKeys.has(lowerId) &&
-                      (!lowerObjId || !inMemoryDeletedKeys.has(lowerObjId))
-                    ) {
+                    const lowerId = String(item.id || '').toLowerCase().trim();
+                    const lowerObjId = String(
+                      item.properties?.OBJECTID ?? item.properties?.objectid ?? ''
+                    )
+                      .toLowerCase()
+                      .trim();
+                    const isDeleted =
+                      inMemoryDeletedKeys.has(lowerKey) ||
+                      (lowerId !== '' && inMemoryDeletedKeys.has(`${fLayer}_id_${lowerId}`)) ||
+                      (lowerObjId !== '' && inMemoryDeletedKeys.has(`${fLayer}_objid_${lowerObjId}`));
+
+                    if (!isDeleted) {
                       let coords = item.coordinates;
                       if (typeof coords === 'string') {
                         try { coords = JSON.parse(coords); } catch (_) { coords = []; }
@@ -165,17 +211,26 @@ export async function ensureFeatureStoreInitialized(): Promise<void> {
         indivSnap.docs.forEach((docSnap: any) => {
           const data = docSnap.data();
           const featId = data.id || docSnap.id;
-          const uniqueKey = getServerFeatureUniqueKey(data);
+          const resolvedLayerId = data.layerId || 'layer1_tim_kiem';
+          const fLayer = String(resolvedLayerId).toLowerCase().trim();
+          const normalizedData = { ...data, id: featId, layerId: resolvedLayerId };
+          const uniqueKey = getServerFeatureUniqueKey(normalizedData);
           const lowerKey = uniqueKey.toLowerCase();
-          const lowerId = String(featId).toLowerCase();
+          const lowerId = String(featId).toLowerCase().trim();
           const lowerDocId = docSnap.id.toLowerCase();
-          const lowerObjId = String(data.properties?.OBJECTID || '').toLowerCase();
+          const isQualifiedDocId =
+            lowerDocId.includes('_objid_') || lowerDocId.includes('_id_') || lowerDocId.includes('_code_');
+          const lowerObjId = String(
+            data.properties?.OBJECTID ?? data.properties?.objectid ?? ''
+          )
+            .toLowerCase()
+            .trim();
 
           if (
             inMemoryDeletedKeys.has(lowerKey) ||
-            inMemoryDeletedKeys.has(lowerId) ||
-            inMemoryDeletedKeys.has(lowerDocId) ||
-            (lowerObjId && inMemoryDeletedKeys.has(lowerObjId))
+            (isQualifiedDocId && inMemoryDeletedKeys.has(lowerDocId)) ||
+            (lowerId !== '' && inMemoryDeletedKeys.has(`${fLayer}_id_${lowerId}`)) ||
+            (lowerObjId !== '' && inMemoryDeletedKeys.has(`${fLayer}_objid_${lowerObjId}`))
           ) {
             return;
           }
@@ -186,7 +241,7 @@ export async function ensureFeatureStoreInitialized(): Promise<void> {
           }
           const item = {
             id: featId,
-            layerId: data.layerId || 'layer1_tim_kiem',
+            layerId: resolvedLayerId,
             name: data.name || '',
             code: data.code || undefined,
             type: data.type || 'Point',
@@ -194,14 +249,27 @@ export async function ensureFeatureStoreInitialized(): Promise<void> {
             properties: data.properties || {},
             updatedAt: data.updatedAt,
           };
+
+          const existing = inMemoryFeatureMap.get(uniqueKey);
+          if (existing) {
+            const existingTime = existing.updatedAt ? new Date(existing.updatedAt).getTime() || 0 : 0;
+            const itemTime = item.updatedAt ? new Date(item.updatedAt).getTime() || 0 : 0;
+            if (!isNaN(existingTime) && !isNaN(itemTime) && itemTime < existingTime) {
+              return;
+            }
+          }
           inMemoryFeatureMap.set(uniqueKey, item);
         });
       } catch (iErr) {
         console.warn('[FeatureStore] Lỗi đọc map_features:', iErr);
       }
 
+      const syncRegAfter = await getSyncRegistry();
+      loadedFeaturesVersion = Math.max(syncRegBefore.featuresVersion, syncRegAfter.featuresVersion);
+      historyBaseVersion = loadedFeaturesVersion;
+      featureChangeHistory.length = 0;
       isFeatureStoreInitialized = true;
-      console.log(`[FeatureStore] Khởi tạo thành công! Tổng cộng: ${inMemoryFeatureMap.size} đối tượng trong RAM.`);
+      console.log(`[FeatureStore] Khởi tạo thành công! Tổng cộng: ${inMemoryFeatureMap.size} đối tượng trong RAM (v${loadedFeaturesVersion}).`);
     } catch (err) {
       console.error('[FeatureStore] Khởi tạo thất bại:', err);
     } finally {
@@ -443,6 +511,22 @@ function classifyServerOsmItem(
 }
 
 export function registerFeatureRoutes(app: express.Express) {
+  onSyncVersionChanged((prev, next) => {
+    if (
+      prev &&
+      next.featuresVersion !== prev.featuresVersion &&
+      localFeatureBumpDepth === 0 &&
+      next.featuresVersion !== loadedFeaturesVersion
+    ) {
+      console.log(
+        `[FeatureStore] Nhận cập nhật featuresVersion từ instance khác (${loadedFeaturesVersion} -> ${next.featuresVersion}), đánh dấu làm mới RAM cache.`
+      );
+      invalidateFeaturesResponseCache(false);
+      featureChangeHistory.length = 0;
+      historyBaseVersion = next.featuresVersion;
+    }
+  });
+
   // OSM Search API
   app.post('/api/osm/search', async (req, res) => {
     try {
@@ -632,14 +716,21 @@ export function registerFeatureRoutes(app: express.Express) {
         return res.status(500).json({ error: 'Firebase Admin SDK not initialized' });
       }
       const { feature } = req.body;
-      if (!feature || !feature.id) {
+      if (!feature || feature.id === undefined || feature.id === null || String(feature.id).trim() === '') {
         return res.status(400).json({ error: 'Missing feature or feature id' });
       }
 
       await ensureFeatureStoreInitialized();
 
       const rawCoords = feature.coordinates || feature.geometry?.coordinates || [];
-      const parsedCoords = typeof rawCoords === 'string' ? JSON.parse(rawCoords || '[]') : rawCoords;
+      let parsedCoords: any = rawCoords;
+      if (typeof rawCoords === 'string') {
+        try {
+          parsedCoords = JSON.parse(rawCoords || '[]');
+        } catch (_) {
+          parsedCoords = [];
+        }
+      }
       const coordsJsonStr = typeof rawCoords === 'string' ? rawCoords : JSON.stringify(rawCoords);
 
       const cleanedDoc: Record<string, any> = {
@@ -653,19 +744,20 @@ export function registerFeatureRoutes(app: express.Express) {
       };
       if (feature.code) cleanedDoc.code = feature.code;
 
-      const docId = getServerFeatureUniqueKey(feature);
+      const docId = getServerFeatureUniqueKey(cleanedDoc).replace(/\//g, '_');
       await adminDb.collection('map_features').doc(docId).set(cleanedDoc, { merge: true });
 
-      // Remove from tombstones if previously marked as deleted
+      const layerQualifiedIdKey = `${cleanedDoc.layerId.toLowerCase()}_id_${String(feature.id).toLowerCase().trim()}`;
+
+      // Remove from tombstones if previously marked as deleted (strictly layer-scoped)
       try {
         const delRef = adminDb.collection('app_settings').doc('deleted_features');
         const delSnap = await delRef.get();
         if (delSnap.exists && Array.isArray(delSnap.data()?.keys)) {
           const keys: string[] = delSnap.data().keys;
           const targetKey = docId.toLowerCase();
-          const targetId = String(feature.id).toLowerCase();
           const filtered = keys.filter(
-            (k) => k.toLowerCase() !== targetKey && k.toLowerCase() !== targetId
+            (k) => k.toLowerCase() !== targetKey && k.toLowerCase() !== layerQualifiedIdKey
           );
           if (filtered.length !== keys.length) {
             await delRef.set({ keys: filtered, updatedAt: new Date().toISOString() });
@@ -685,14 +777,28 @@ export function registerFeatureRoutes(app: express.Express) {
         updatedAt: cleanedDoc.updatedAt,
       };
       inMemoryDeletedKeys.delete(docId.toLowerCase());
-      inMemoryDeletedKeys.delete(String(feature.id).toLowerCase());
+      inMemoryDeletedKeys.delete(layerQualifiedIdKey);
       inMemoryFeatureMap.set(docId, cachedItem);
-      invalidateFeaturesResponseCache();
+      invalidateFeaturesResponseCache(true);
 
-      const newVer = await bumpSyncVersion('features');
-      recordFeatureChange('upsert', docId, cachedItem, newVer);
+      const prevLoaded = loadedFeaturesVersion;
+      localFeatureBumpDepth++;
+      let newVer = 1;
+      try {
+        newVer = await bumpSyncVersion('features');
+      } finally {
+        localFeatureBumpDepth--;
+      }
 
-      res.json({ success: true, docId });
+      if (prevLoaded > 0 && newVer === prevLoaded + 1) {
+        loadedFeaturesVersion = newVer;
+        recordFeatureChange('upsert', docId, cachedItem, newVer);
+      } else {
+        invalidateFeaturesResponseCache(false);
+        recordFeatureChange('reset', '__concurrent_save_reset__', undefined, newVer);
+      }
+
+      res.json({ success: true, docId, version: newVer });
     } catch (err: any) {
       console.error('[API POST /api/features/save] Error:', err);
       res.status(500).json({ error: err.message || 'Failed to save feature' });
@@ -710,29 +816,44 @@ export function registerFeatureRoutes(app: express.Express) {
         return res.status(400).json({ error: 'Missing feature identifiers' });
       }
 
+      await ensureFeatureStoreInitialized();
+
       const strId = id ? String(id).trim() : '';
       const strObjId = objectId !== undefined && objectId !== null ? String(objectId).trim() : '';
       const strUniqueKey = uniqueKey ? String(uniqueKey).trim() : '';
       const strLayerId = layerId ? String(layerId).trim() : '';
 
-      // 1. Candidate document IDs to delete directly in map_features
-      const candidateDocIds = new Set<string>();
-      if (strId) candidateDocIds.add(strId);
-      if (strUniqueKey) candidateDocIds.add(strUniqueKey);
-      if (strLayerId && strObjId) {
-        candidateDocIds.add(`${strLayerId}_objid_${strObjId.toLowerCase()}`);
-        candidateDocIds.add(`${strLayerId}_id_${strObjId.toLowerCase()}`);
+      let effectiveLayerId = strLayerId;
+      if (!effectiveLayerId && strUniqueKey) {
+        const m = strUniqueKey.match(/^(.*?)_(objid|id|code)_/i);
+        if (m && m[1]) effectiveLayerId = m[1];
       }
-      if (strLayerId && strId) {
-        candidateDocIds.add(`${strLayerId}_id_${strId.toLowerCase()}`);
-        candidateDocIds.add(`${strLayerId}_objid_${strId.toLowerCase()}`);
+      if (!effectiveLayerId && strId) {
+        const m = strId.match(/^(.*?)_(objid|id|code)_/i);
+        if (m && m[1]) effectiveLayerId = m[1];
+      }
+      const effectiveLayerLower = effectiveLayerId.toLowerCase().trim();
+
+      // 1. Candidate document IDs to delete directly in map_features (strictly layer-scoped)
+      const candidateDocIds = new Set<string>();
+      if (strUniqueKey) candidateDocIds.add(strUniqueKey);
+      if (effectiveLayerId && strObjId) {
+        candidateDocIds.add(`${effectiveLayerId}_objid_${strObjId.toLowerCase()}`);
+        candidateDocIds.add(`${effectiveLayerId}_id_${strObjId.toLowerCase()}`);
+      }
+      if (effectiveLayerId && strId) {
+        candidateDocIds.add(`${effectiveLayerId}_id_${strId.toLowerCase()}`);
+        candidateDocIds.add(`${effectiveLayerId}_objid_${strId.toLowerCase()}`);
+      }
+      if (strId && (!effectiveLayerLower || strId.toLowerCase().startsWith(`${effectiveLayerLower}_`))) {
+        candidateDocIds.add(strId);
       }
 
       for (const candId of candidateDocIds) {
         await adminDb.collection('map_features').doc(candId).delete().catch(() => {});
       }
 
-      // 2. Query map_features to catch any documents matching id, code, or OBJECTID
+      // 2. Query map_features to catch any documents matching id, code, or OBJECTID within the target layer
       try {
         const matchesSnap = await adminDb.collection('map_features').get();
         const batch = adminDb.batch();
@@ -740,20 +861,26 @@ export function registerFeatureRoutes(app: express.Express) {
 
         matchesSnap.docs.forEach((docSnap: any) => {
           const d = docSnap.data();
+          const dLayerLower = String(d.layerId || '').toLowerCase().trim();
+          if (effectiveLayerLower && dLayerLower !== effectiveLayerLower) {
+            return;
+          }
+
           const docDocId = docSnap.id.toLowerCase();
+          const dUniqueKey = getServerFeatureUniqueKey(d).toLowerCase();
           const dId = String(d.id || '').toLowerCase();
           const dCode = String(d.code || '').toLowerCase();
           const dObjId = String(
-            d.properties?.OBJECTID ||
-            d.properties?.objectid ||
-            d.properties?.fid ||
+            d.properties?.OBJECTID ??
+            d.properties?.objectid ??
+            d.properties?.fid ??
             ''
           ).toLowerCase();
 
           const isMatch =
-            (strId && (docDocId === strId.toLowerCase() || dId === strId.toLowerCase() || dCode === strId.toLowerCase())) ||
-            (strObjId && (dObjId === strObjId.toLowerCase() || dCode.includes(strObjId.toLowerCase()))) ||
-            (strUniqueKey && docDocId === strUniqueKey.toLowerCase());
+            (strUniqueKey && (docDocId === strUniqueKey.toLowerCase() || dUniqueKey === strUniqueKey.toLowerCase())) ||
+            (strId && (docDocId === strId.toLowerCase() || dUniqueKey === strId.toLowerCase() || dId === strId.toLowerCase() || dCode === strId.toLowerCase())) ||
+            (strObjId && dObjId !== '' && dObjId === strObjId.toLowerCase());
 
           if (isMatch) {
             batch.delete(docSnap.ref);
@@ -768,11 +895,16 @@ export function registerFeatureRoutes(app: express.Express) {
         console.warn('[API /api/features/delete] Query map_features warning:', qErr);
       }
 
-      // 3. Scan and remove from layer_chunks if present
+      // 3. Scan and remove from layer_chunks if present (strictly scoped to effectiveLayerId)
       try {
         const chunksSnap = await adminDb.collection('layer_chunks').get();
         for (const chunkDoc of chunksSnap.docs) {
           const cData = chunkDoc.data();
+          const chunkLayerLower = String(cData?.layerId || '').toLowerCase().trim();
+          if (effectiveLayerLower && chunkLayerLower && chunkLayerLower !== effectiveLayerLower) {
+            continue;
+          }
+
           if (cData && cData.payloadJson) {
             let chunkList: any[] = [];
             try { chunkList = JSON.parse(cData.payloadJson); } catch (_) {}
@@ -781,19 +913,23 @@ export function registerFeatureRoutes(app: express.Express) {
               const originalLen = chunkList.length;
               const filteredList = chunkList.filter((item: any) => {
                 if (!item) return false;
+                const itemLayerLower = String(item.layerId || '').toLowerCase().trim();
+                if (effectiveLayerLower && itemLayerLower !== effectiveLayerLower) {
+                  return true;
+                }
+
                 const itemId = String(item.id || '').toLowerCase();
-                const itemCode = String(item.code || '').toLowerCase();
                 const itemObjId = String(
-                  item.properties?.OBJECTID ||
-                  item.properties?.objectid ||
-                  item.properties?.fid ||
+                  item.properties?.OBJECTID ??
+                  item.properties?.objectid ??
+                  item.properties?.fid ??
                   ''
                 ).toLowerCase();
                 const itemKey = getServerFeatureUniqueKey(item).toLowerCase();
 
                 if (strId && (itemId === strId.toLowerCase() || itemKey === strId.toLowerCase())) return false;
                 if (strUniqueKey && itemKey === strUniqueKey.toLowerCase()) return false;
-                if (strObjId && itemObjId === strObjId.toLowerCase()) return false;
+                if (strObjId && itemObjId !== '' && itemObjId === strObjId.toLowerCase()) return false;
                 return true;
               });
 
@@ -811,58 +947,87 @@ export function registerFeatureRoutes(app: express.Express) {
         console.warn('[API /api/features/delete] layer_chunks cleanup warning:', chunkErr);
       }
 
-      // 4. Save tombstone in app_settings/deleted_features
+      // 4. Save layer-qualified tombstones in app_settings/deleted_features
+      const tombstoneKeys = new Set<string>();
+      for (const candId of candidateDocIds) {
+        tombstoneKeys.add(candId.toLowerCase());
+      }
+      if (strUniqueKey) tombstoneKeys.add(strUniqueKey.toLowerCase());
+      if (effectiveLayerId && strObjId) {
+        tombstoneKeys.add(`${effectiveLayerLower}_objid_${strObjId.toLowerCase()}`);
+      }
+      if (effectiveLayerId && strId) {
+        tombstoneKeys.add(`${effectiveLayerLower}_id_${strId.toLowerCase()}`);
+      }
+      if (!effectiveLayerId && strId) {
+        tombstoneKeys.add(strId.toLowerCase());
+      }
+
       try {
         const delRef = adminDb.collection('app_settings').doc('deleted_features');
         const delSnap = await delRef.get();
         const existingKeys: string[] = delSnap.exists && Array.isArray(delSnap.data()?.keys) ? delSnap.data().keys : [];
-        const toAdd = [strId, strObjId, strUniqueKey].filter(Boolean);
-        const updatedKeys = Array.from(new Set([...existingKeys, ...toAdd])).slice(-1000);
+        const updatedKeys = Array.from(new Set([...existingKeys, ...Array.from(tombstoneKeys)])).slice(-1000);
         await delRef.set({ keys: updatedKeys, updatedAt: new Date().toISOString() });
       } catch (_) {}
 
       // Update in-memory feature store immediately (0ms propagation)
       for (const candId of candidateDocIds) {
         inMemoryFeatureMap.delete(candId);
-        inMemoryDeletedKeys.add(candId.toLowerCase());
-      }
-      if (strId) {
-        inMemoryFeatureMap.delete(strId);
-        inMemoryDeletedKeys.add(strId.toLowerCase());
       }
       if (strUniqueKey) {
         inMemoryFeatureMap.delete(strUniqueKey);
-        inMemoryDeletedKeys.add(strUniqueKey.toLowerCase());
       }
-      if (strObjId) {
-        inMemoryDeletedKeys.add(strObjId.toLowerCase());
+      for (const tk of tombstoneKeys) {
+        inMemoryDeletedKeys.add(tk);
       }
       for (const [key, item] of Array.from(inMemoryFeatureMap.entries())) {
+        const itemLayerLower = String(item.layerId || '').toLowerCase().trim();
+        if (effectiveLayerLower && itemLayerLower !== effectiveLayerLower) {
+          continue;
+        }
         const itemId = String(item.id || '').toLowerCase();
         const itemCode = String(item.code || '').toLowerCase();
         const itemObjId = String(
-          item.properties?.OBJECTID ||
-          item.properties?.objectid ||
-          item.properties?.fid ||
+          item.properties?.OBJECTID ??
+          item.properties?.objectid ??
+          item.properties?.fid ??
           ''
         ).toLowerCase();
         const isMatch =
           (strId && (key.toLowerCase() === strId.toLowerCase() || itemId === strId.toLowerCase() || itemCode === strId.toLowerCase())) ||
-          (strObjId && (itemObjId === strObjId.toLowerCase() || itemCode.includes(strObjId.toLowerCase()))) ||
+          (strObjId && itemObjId !== '' && itemObjId === strObjId.toLowerCase()) ||
           (strUniqueKey && key.toLowerCase() === strUniqueKey.toLowerCase());
         if (isMatch) {
           inMemoryFeatureMap.delete(key);
           inMemoryDeletedKeys.add(key.toLowerCase());
-          inMemoryDeletedKeys.add(itemId);
+          if (itemLayerLower && itemId) {
+            inMemoryDeletedKeys.add(`${itemLayerLower}_id_${itemId}`);
+          }
         }
       }
 
-      invalidateFeaturesResponseCache();
-      const newVersion = await bumpSyncVersion('features');
-      const tombstoneKey = strUniqueKey || strId || (candidateDocIds.size > 0 ? Array.from(candidateDocIds)[0] : 'unknown');
-      recordFeatureChange('delete', tombstoneKey, undefined, newVersion);
+      invalidateFeaturesResponseCache(true);
 
-      res.json({ success: true });
+      const prevLoaded = loadedFeaturesVersion;
+      localFeatureBumpDepth++;
+      let newVersion = 1;
+      try {
+        newVersion = await bumpSyncVersion('features');
+      } finally {
+        localFeatureBumpDepth--;
+      }
+
+      const tombstoneKey = strUniqueKey || (tombstoneKeys.size > 0 ? Array.from(tombstoneKeys)[0] : 'unknown');
+      if (prevLoaded > 0 && newVersion === prevLoaded + 1) {
+        loadedFeaturesVersion = newVersion;
+        recordFeatureChange('delete', tombstoneKey, undefined, newVersion);
+      } else {
+        invalidateFeaturesResponseCache(false);
+        recordFeatureChange('reset', '__concurrent_delete_reset__', undefined, newVersion);
+      }
+
+      res.json({ success: true, version: newVersion });
     } catch (err: any) {
       console.error('[API POST /api/features/delete] Error:', err);
       res.status(500).json({ error: err.message || 'Failed to delete feature' });
@@ -899,31 +1064,28 @@ export function registerFeatureRoutes(app: express.Express) {
               const chunkRef = adminDb.collection('layer_chunks').doc(chunk.id);
               batch.set(chunkRef, {
                 chunkIndex: chunk.chunkIndex,
+                layerId: chunk.layerId,
                 itemCount: chunk.itemCount,
                 payloadJson: sanitizedPayload,
                 updatedAt: new Date().toISOString(),
               }, { merge: true });
-
-              try {
-                const list: any[] = JSON.parse(sanitizedPayload);
-                if (Array.isArray(list)) {
-                  for (const item of list) {
-                    if (item) {
-                      const uniqueKey = getServerFeatureUniqueKey(item);
-                      inMemoryFeatureMap.set(uniqueKey, item);
-                      inMemoryDeletedKeys.delete(uniqueKey.toLowerCase());
-                      if (item.id) inMemoryDeletedKeys.delete(String(item.id).toLowerCase());
-                    }
-                  }
-                }
-              } catch (_) {}
             }
           }
           await batch.commit();
         }
-        invalidateFeaturesResponseCache();
-        await bumpSyncVersion('features');
-        return res.json({ success: true, count: features?.length || 0 });
+
+        // Tự động làm sạch và nạp lại toàn bộ RAM cache của Server ngay sau khi lưu chunk
+        localFeatureBumpDepth++;
+        let newVer = 1;
+        try {
+          newVer = await bumpSyncVersion('features');
+        } finally {
+          localFeatureBumpDepth--;
+        }
+        invalidateFeaturesResponseCache(false);
+        await ensureFeatureStoreInitialized(true);
+        recordFeatureChange('reset', '__batch_chunks_reset__', undefined, loadedFeaturesVersion || newVer);
+        return res.json({ success: true, count: inMemoryFeatureMap.size, version: loadedFeaturesVersion || newVer });
       }
 
       if (Array.isArray(features)) {
@@ -933,49 +1095,38 @@ export function registerFeatureRoutes(app: express.Express) {
           const batch = adminDb.batch();
           for (const feat of slice) {
             if (feat && feat.id) {
-              const docRef = adminDb.collection('map_features').doc(String(feat.id));
+              const resolvedLayerId = feat.layerId || 'layer1_tim_kiem';
               const rawCoords = feat.coordinates || feat.geometry?.coordinates || [];
               const coordsJsonStr = typeof rawCoords === 'string' ? rawCoords : JSON.stringify(rawCoords);
               const cleanedProps = cleanShapePropertiesServer(feat.properties || {});
-              batch.set(
-                docRef,
-                {
-                  id: String(feat.id),
-                  layerId: feat.layerId || 'layer1_tim_kiem',
-                  name: feat.name || '',
-                  type: feat.type || feat.geometry?.type || 'Point',
-                  coordinates: coordsJsonStr,
-                  properties: cleanedProps,
-                  updatedAt: feat.updatedAt || new Date().toISOString(),
-                },
-                { merge: true }
-              );
-
-              let parsedCoords = rawCoords;
-              if (typeof rawCoords === 'string') {
-                try { parsedCoords = JSON.parse(rawCoords); } catch (_) { parsedCoords = []; }
-              }
-              const cachedItem = {
+              const docPayload = {
                 id: String(feat.id),
-                layerId: feat.layerId || 'layer1_tim_kiem',
+                layerId: resolvedLayerId,
                 name: feat.name || '',
-                code: feat.code || undefined,
+                ...(feat.code ? { code: feat.code } : {}),
                 type: feat.type || feat.geometry?.type || 'Point',
-                coordinates: parsedCoords,
+                coordinates: coordsJsonStr,
                 properties: cleanedProps,
                 updatedAt: feat.updatedAt || new Date().toISOString(),
               };
-              const uniqueKey = getServerFeatureUniqueKey(cachedItem);
-              inMemoryFeatureMap.set(uniqueKey, cachedItem);
-              inMemoryDeletedKeys.delete(uniqueKey.toLowerCase());
-              inMemoryDeletedKeys.delete(String(feat.id).toLowerCase());
+              const docId = getServerFeatureUniqueKey(docPayload);
+              const docRef = adminDb.collection('map_features').doc(docId);
+              batch.set(docRef, docPayload, { merge: true });
             }
           }
           await batch.commit();
         }
-        invalidateFeaturesResponseCache();
-        await bumpSyncVersion('features');
-        return res.json({ success: true, count: features.length });
+        localFeatureBumpDepth++;
+        let newVer = 1;
+        try {
+          newVer = await bumpSyncVersion('features');
+        } finally {
+          localFeatureBumpDepth--;
+        }
+        invalidateFeaturesResponseCache(false);
+        await ensureFeatureStoreInitialized(true);
+        recordFeatureChange('reset', '__batch_features_reset__', undefined, loadedFeaturesVersion || newVer);
+        return res.json({ success: true, count: inMemoryFeatureMap.size, version: loadedFeaturesVersion || newVer });
       }
 
       res.status(400).json({ error: 'Invalid features or chunks array' });
@@ -985,25 +1136,49 @@ export function registerFeatureRoutes(app: express.Express) {
     }
   });
 
+  // Explicitly invalidate and reload server-side feature cache
+  app.post('/api/features/invalidate-cache', requireEditorOrAdmin, async (req, res) => {
+    try {
+      localFeatureBumpDepth++;
+      let newVer = 1;
+      try {
+        newVer = await bumpSyncVersion('features');
+      } finally {
+        localFeatureBumpDepth--;
+      }
+      invalidateFeaturesResponseCache(false);
+      await ensureFeatureStoreInitialized(true);
+      recordFeatureChange('reset', '__manual_invalidate_reset__', undefined, loadedFeaturesVersion || newVer);
+      return res.json({
+        success: true,
+        totalFeatures: inMemoryFeatureMap.size,
+        version: loadedFeaturesVersion || newVer,
+        message: 'Đã làm mới bộ nhớ đệm máy chủ thành công',
+      });
+    } catch (err: any) {
+      console.error('[API POST /api/features/invalidate-cache] Error:', err);
+      return res.status(500).json({ error: err.message || 'Lỗi làm mới cache máy chủ' });
+    }
+  });
+
   // GET all shared map features directly from in-memory store
   app.get('/api/features/all', async (req, res) => {
     try {
-      if (!adminDb) return res.json({ features: [] });
+      if (!adminDb) return res.json({ features: [], version: 0 });
 
-      const isFresh = req.query.fresh === '1';
+      const isFresh = req.query.fresh === '1' || req.query.fresh === 'true';
       if (isFresh) {
-        isFeatureStoreInitialized = false;
-        featureStoreInitPromise = null;
+        invalidateFeaturesResponseCache(false);
       }
-      await ensureFeatureStoreInitialized();
+      await ensureFeatureStoreInitialized(isFresh);
 
       const { layerId, bbox } = req.query;
 
       if (!layerId && !bbox) {
-        if (!cachedFeaturesAllPayload || !cachedFeaturesAllEtag) {
+        if (!cachedFeaturesAllPayload || !cachedFeaturesAllEtag || isFresh) {
           const features = Array.from(inMemoryFeatureMap.values());
-          cachedFeaturesAllPayload = { features };
-          cachedFeaturesAllEtag = `W/"features-${features.length}-${crypto.createHash('md5').update(JSON.stringify(features)).digest('hex').slice(0, 16)}"`;
+          cachedFeaturesAllPayload = { features, version: loadedFeaturesVersion };
+          cachedFeaturesAllEtag = `W/"features-${loadedFeaturesVersion}-${features.length}-${crypto.createHash('md5').update(JSON.stringify(features)).digest('hex').slice(0, 16)}"`;
         }
 
         const clientEtag = req.headers['if-none-match'];
@@ -1011,7 +1186,12 @@ export function registerFeatureRoutes(app: express.Express) {
           return res.status(304).end();
         }
 
-        res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=120');
+        if (isFresh) {
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+          res.setHeader('Pragma', 'no-cache');
+        } else {
+          res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+        }
         res.setHeader('ETag', cachedFeaturesAllEtag);
         return res.json(cachedFeaturesAllPayload);
       }
@@ -1037,8 +1217,8 @@ export function registerFeatureRoutes(app: express.Express) {
         }
       }
 
-      res.setHeader('Cache-Control', 'public, max-age=60');
-      return res.json({ features: filtered });
+      res.setHeader('Cache-Control', isFresh ? 'no-store, no-cache, must-revalidate, private' : 'no-cache, must-revalidate');
+      return res.json({ features: filtered, version: loadedFeaturesVersion });
     } catch (err: any) {
       console.error('[API GET /api/features/all] Error:', err);
       res.status(500).json({ error: err.message || 'Failed to load features' });
@@ -1048,6 +1228,9 @@ export function registerFeatureRoutes(app: express.Express) {
   // GET incremental delta of shared map features
   app.get('/api/features/delta', async (req, res) => {
     try {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('Pragma', 'no-cache');
+
       if (!adminDb) return res.json({ status: 'full', currentVersion: 0, features: [] });
 
       await ensureFeatureStoreInitialized();
@@ -1059,32 +1242,68 @@ export function registerFeatureRoutes(app: express.Express) {
         return res.json({ status: 'up_to_date', currentVersion });
       }
 
-      const minRecordedVer = featureChangeHistory.length > 0 ? featureChangeHistory[0].version : currentVersion;
-      if (sinceVersion > 0 && sinceVersion >= minRecordedVer) {
-        const upserted: any[] = [];
-        const deletedKeys: string[] = [];
-        const seenUpsertKeys = new Set<string>();
+      if (
+        sinceVersion > 0 &&
+        sinceVersion < currentVersion &&
+        sinceVersion >= historyBaseVersion &&
+        featureChangeHistory.length > 0
+      ) {
+        const recordsByVersion = new Map<number, FeatureChangeRecord[]>();
+        let hasReset = false;
 
         for (const change of featureChangeHistory) {
-          if (change.version > sinceVersion) {
-            if (change.type === 'delete') {
-              deletedKeys.push(change.key);
-            } else if (change.type === 'upsert' && change.feature) {
-              if (!seenUpsertKeys.has(change.key)) {
-                seenUpsertKeys.add(change.key);
-                upserted.push(change.feature);
-              }
+          if (change.version > sinceVersion && change.version <= currentVersion) {
+            if (change.type === 'reset') {
+              hasReset = true;
+              break;
+            }
+            const list = recordsByVersion.get(change.version) || [];
+            list.push(change);
+            recordsByVersion.set(change.version, list);
+          }
+        }
+
+        let isContiguous = !hasReset;
+        if (isContiguous) {
+          for (let v = sinceVersion + 1; v <= currentVersion; v++) {
+            if (!recordsByVersion.has(v)) {
+              isContiguous = false;
+              break;
             }
           }
         }
 
-        return res.json({
-          status: 'delta',
-          currentVersion,
-          sinceVersion,
-          upserted,
-          deletedKeys,
-        });
+        if (isContiguous) {
+          const latestByKey = new Map<string, { type: 'upsert' | 'delete'; key: string; feature?: any }>();
+          for (let v = sinceVersion + 1; v <= currentVersion; v++) {
+            const changes = recordsByVersion.get(v) || [];
+            for (const change of changes) {
+              if (change.type === 'delete') {
+                latestByKey.set(change.key, { type: 'delete', key: change.key });
+              } else if (change.type === 'upsert' && change.feature) {
+                latestByKey.set(change.key, { type: 'upsert', key: change.key, feature: change.feature });
+              }
+            }
+          }
+
+          const upserted: any[] = [];
+          const deletedKeys: string[] = [];
+          for (const entry of latestByKey.values()) {
+            if (entry.type === 'delete') {
+              deletedKeys.push(entry.key);
+            } else if (entry.type === 'upsert' && entry.feature) {
+              upserted.push(entry.feature);
+            }
+          }
+
+          return res.json({
+            status: 'delta',
+            currentVersion,
+            sinceVersion,
+            upserted,
+            deletedKeys,
+          });
+        }
       }
 
       const features = Array.from(inMemoryFeatureMap.values());
@@ -1099,28 +1318,55 @@ export function registerFeatureRoutes(app: express.Express) {
     }
   });
 
-  // GET single feature by ID via Admin SDK
+  // GET single feature by ID (optionally scoped by layerId or uniqueKey)
   app.get('/api/features/:id', async (req, res) => {
     try {
       if (!adminDb) return res.status(404).json({ error: 'Database not initialized' });
       const { id } = req.params;
-      const docSnap = await adminDb.collection('map_features').doc(String(id)).get();
+      const reqLayerId = typeof req.query.layerId === 'string' ? req.query.layerId.trim() : '';
+      const reqUniqueKey = typeof req.query.uniqueKey === 'string' ? req.query.uniqueKey.trim() : '';
+
+      await ensureFeatureStoreInitialized();
+      const targetIdLower = String(id).toLowerCase().trim();
+      const targetKeyLower = reqUniqueKey.toLowerCase();
+      const targetLayerLower = reqLayerId.toLowerCase();
+
+      if (reqUniqueKey && inMemoryFeatureMap.has(reqUniqueKey)) {
+        return res.json(inMemoryFeatureMap.get(reqUniqueKey));
+      }
+      for (const [k, item] of inMemoryFeatureMap.entries()) {
+        const itemLayerLower = String(item.layerId || '').toLowerCase().trim();
+        if (targetLayerLower && itemLayerLower !== targetLayerLower) continue;
+        if (
+          (targetKeyLower && k.toLowerCase() === targetKeyLower) ||
+          k.toLowerCase() === targetIdLower ||
+          String(item.id || '').toLowerCase().trim() === targetIdLower
+        ) {
+          return res.json(item);
+        }
+      }
+
+      const candidateDocId = reqUniqueKey || String(id);
+      const docSnap = await adminDb.collection('map_features').doc(candidateDocId).get();
       if (docSnap.exists) {
         const data = docSnap.data();
-        let coords = data.coordinates;
-        if (typeof coords === 'string') {
-          try { coords = JSON.parse(coords); } catch (_) { coords = []; }
+        const docLayer = data.layerId || 'layer1_tim_kiem';
+        if (!targetLayerLower || docLayer.toLowerCase().trim() === targetLayerLower) {
+          let coords = data.coordinates;
+          if (typeof coords === 'string') {
+            try { coords = JSON.parse(coords); } catch (_) { coords = []; }
+          }
+          return res.json({
+            id: data.id || docSnap.id,
+            layerId: docLayer,
+            name: data.name || '',
+            code: data.code,
+            type: data.type || 'Point',
+            coordinates: coords,
+            properties: data.properties || {},
+            updatedAt: data.updatedAt,
+          });
         }
-        return res.json({
-          id: data.id || docSnap.id,
-          layerId: data.layerId || 'layer1_tim_kiem',
-          name: data.name || '',
-          code: data.code,
-          type: data.type || 'Point',
-          coordinates: coords,
-          properties: data.properties || {},
-          updatedAt: data.updatedAt,
-        });
       }
       return res.status(404).json({ error: 'Feature not found' });
     } catch (err: any) {

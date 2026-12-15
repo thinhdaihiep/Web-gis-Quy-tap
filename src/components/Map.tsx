@@ -34,7 +34,7 @@ interface MapProps {
   selectedFeatureId?: string | null;
   activeDrawMode?: DrawToolMode;
   pendingPasteFeature?: GeoJsonFeatureItem | null;
-  targetMarkerLocation?: { lat: number; lng: number; timestamp?: number } | null;
+  targetMarkerLocation?: { lat: number; lng: number; timestamp?: number; zoom?: number; skipFlyTo?: boolean } | null;
   selectedCRS?: '4326' | '3405' | '3406';
   currentRole: 'admin' | 'editor' | 'guest';
   onMapReady?: (map: L.Map) => void;
@@ -434,11 +434,13 @@ export const MapComponent: React.FC<MapProps> = ({
     if (!map) return;
 
     const latlng = L.latLng(targetMarkerLocation.lat, targetMarkerLocation.lng);
-    try {
-      (map as any).stop?.();
-    } catch (e) {}
+    if (!targetMarkerLocation.skipFlyTo) {
+      try {
+        (map as any).stop?.();
+      } catch (e) {}
 
-    map.flyTo(latlng, 13, { duration: 0.35 });
+      map.flyTo(latlng, targetMarkerLocation.zoom ?? 13, { duration: 0.35 });
+    }
     setOrUpdateMarkPoint(latlng);
   }, [targetMarkerLocation, setOrUpdateMarkPoint]);
 

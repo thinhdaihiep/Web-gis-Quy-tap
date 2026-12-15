@@ -59,7 +59,7 @@ export function saveLocalSyncVersions(versions: Partial<SyncVersions>): void {
 
 export async function fetchServerSyncVersions(): Promise<SyncVersions | null> {
   try {
-    const res = await fetch('/api/sync/versions');
+    const res = await fetch('/api/sync/versions', { cache: 'no-store' });
     if (res.ok) {
       const data = await res.json();
       if (data.success && data.versions) {
@@ -70,6 +70,8 @@ export async function fetchServerSyncVersions(): Promise<SyncVersions | null> {
   return null;
 }
 
+let syncInFlightPromise: Promise<void> | null = null;
+
 /**
  * Intelligent selective background sync for all collections using Global Sync Registry
  */
@@ -77,127 +79,167 @@ export async function syncAllCachedDataIfOutdated(callbacks?: {
   onFeaturesUpdated?: (features: GeoJsonFeatureItem[]) => void;
   onRasterUpdated?: (layers: RasterLayer[]) => void;
   onConfigsUpdated?: (layerNames: Record<string, string>) => void;
-  onAliasesUpdated?: (aliases: Record<string, string>) => void;
+  onAliasesUpdated?: (data: { aliases: Record<string, string>; hiddenFields: Record<string, boolean> }) => void;
 }) {
-  try {
-    const serverVersions = await fetchServerSyncVersions();
-    if (!serverVersions) return;
-    const localVersions = getLocalSyncVersions();
+  if (syncInFlightPromise) {
+    return syncInFlightPromise;
+  }
 
-    // 1. Kiểm tra lớp bản đồ Raster
-    const sRaster = Number(serverVersions.rasterVersion) || 1;
-    const lRaster = Number(localVersions.rasterVersion) || 0;
-    if (sRaster > lRaster || lRaster === 0) {
-      try {
-        const res = await fetch('/api/raster-layers?fresh=1');
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.layers) && data.layers.length > 0) {
-            saveCachedRasterLayers(data.layers);
-            await setCachedData(CACHE_KEY_RASTER_LAYERS, data.layers);
-            saveLocalSyncVersions({ rasterVersion: sRaster, rasterUpdatedAt: serverVersions.rasterUpdatedAt });
-            if (callbacks?.onRasterUpdated) callbacks.onRasterUpdated(data.layers);
-          }
-        }
-      } catch (rErr) {
-        console.warn('[Sync] Cập nhật raster nền thất bại:', rErr);
-      }
-    }
+  syncInFlightPromise = (async () => {
+    try {
+      const serverVersions = await fetchServerSyncVersions();
+      if (!serverVersions) return;
+      const localVersions = getLocalSyncVersions();
 
-    // 2. Kiểm tra lớp đối tượng bản đồ Map Features (Mộ chí, điểm quy tập)
-    const sFeat = Number(serverVersions.featuresVersion) || 1;
-    const lFeat = Number(localVersions.featuresVersion) || 0;
-    if (sFeat > lFeat || lFeat === 0) {
-      try {
-        if (lFeat > 0) {
-          // Đồng bộ vi sai tăng dần (Incremental Delta Sync) - chỉ nạp các đối tượng thêm mới/sửa/xóa
-          const deltaRes = await fetch(`/api/features/delta?sinceVersion=${lFeat}`);
-          if (deltaRes.ok) {
-            const deltaData = await deltaRes.json();
-            if (deltaData.status === 'up_to_date') {
-              saveLocalSyncVersions({ featuresVersion: sFeat, featuresUpdatedAt: serverVersions.featuresUpdatedAt });
-            } else if (deltaData.status === 'delta' && Array.isArray(deltaData.upserted)) {
-              const cached = await getCachedMapFeatures();
-              const delSet = new Set<string>((deltaData.deletedKeys || []).map((k: string) => String(k).toLowerCase()));
-              const filtered = cached.filter((item) => {
-                const uKey = getItemUniqueKey(item).toLowerCase();
-                const fId = String(item.id || '').toLowerCase();
-                const objId = String(item.properties?.OBJECTID ?? item.properties?.objectid ?? '').toLowerCase();
-                return !delSet.has(uKey) && !delSet.has(fId) && (!objId || !delSet.has(objId));
-              });
-              const cleanedUpserted = deltaData.upserted.map((feat: any) => ({
-                ...feat,
-                properties: cleanShapeProperties(feat.properties || {}),
-              }));
-              const updatedList = deduplicateFeaturesList([...filtered, ...cleanedUpserted]);
-              await setCachedMapFeatures(updatedList);
-              saveLocalSyncVersions({ featuresVersion: sFeat, featuresUpdatedAt: serverVersions.featuresUpdatedAt });
-              if (callbacks?.onFeaturesUpdated) callbacks.onFeaturesUpdated(updatedList);
-            } else if (deltaData.status === 'full' && Array.isArray(deltaData.features)) {
-              const cleaned = deduplicateFeaturesList(
-                deltaData.features.map((feat: any) => ({
-                  ...feat,
-                  properties: cleanShapeProperties(feat.properties || {}),
-                }))
-              );
-              await setCachedMapFeatures(cleaned);
-              saveLocalSyncVersions({ featuresVersion: sFeat, featuresUpdatedAt: serverVersions.featuresUpdatedAt });
-              if (callbacks?.onFeaturesUpdated) callbacks.onFeaturesUpdated(cleaned);
+      // 1. Kiểm tra lớp bản đồ Raster
+      const sRaster = Number(serverVersions.rasterVersion) || 1;
+      const lRaster = Number(localVersions.rasterVersion) || 0;
+      if (sRaster !== lRaster || lRaster === 0) {
+        try {
+          const res = await fetch('/api/raster-layers?fresh=1', { cache: 'no-store' });
+          if (res.ok) {
+            const data = await res.json();
+            if (Array.isArray(data.layers)) {
+              saveCachedRasterLayers(data.layers);
+              await setCachedData(CACHE_KEY_RASTER_LAYERS, data.layers);
+              saveLocalSyncVersions({ rasterVersion: sRaster, rasterUpdatedAt: serverVersions.rasterUpdatedAt });
+              if (callbacks?.onRasterUpdated) callbacks.onRasterUpdated(data.layers);
             }
           }
-        } else {
-          // Lần đầu khởi tạo trên thiết bị: tải snapshot toàn bộ
-          const freshFeatures = await loadSharedFeaturesFromFirestore(true);
-          if (freshFeatures && freshFeatures.length > 0) {
+        } catch (rErr) {
+          console.warn('[Sync] Cập nhật raster nền thất bại:', rErr);
+        }
+      }
+
+      // 2. Kiểm tra lớp đối tượng bản đồ Map Features (Mộ chí, điểm quy tập)
+      const sFeat = Number(serverVersions.featuresVersion) || 1;
+      const lFeat = Number(localVersions.featuresVersion) || 0;
+      if (sFeat !== lFeat || lFeat === 0) {
+        try {
+          if (lFeat > 0) {
+            // Đồng bộ vi sai tăng dần (Incremental Delta Sync) - chỉ nạp các đối tượng thêm mới/sửa/xóa
+            const deltaRes = await fetch(`/api/features/delta?sinceVersion=${lFeat}`, { cache: 'no-store' });
+            if (deltaRes.ok) {
+              const deltaData = await deltaRes.json();
+              const resolvedVer = Number(deltaData.currentVersion) || sFeat;
+              if (deltaData.status === 'up_to_date') {
+                saveLocalSyncVersions({ featuresVersion: resolvedVer, featuresUpdatedAt: serverVersions.featuresUpdatedAt });
+              } else if (deltaData.status === 'delta' && Array.isArray(deltaData.upserted)) {
+                const cached = await getCachedMapFeatures();
+                const delSet = new Set<string>((deltaData.deletedKeys || []).map((k: string) => String(k).toLowerCase()));
+                const mergedMap = new Map<string, GeoJsonFeatureItem>();
+
+                cached.forEach((item) => {
+                  const fLayer = String(item.layerId || 'default').toLowerCase().trim();
+                  const uKey = getItemUniqueKey(item).toLowerCase().trim();
+                  const fId = String(item.id || '').toLowerCase().trim();
+                  const objId = String(item.properties?.OBJECTID ?? item.properties?.objectid ?? '').toLowerCase().trim();
+                  const isDeleted =
+                    delSet.has(uKey) ||
+                    (fId !== '' && delSet.has(`${fLayer}_id_${fId}`)) ||
+                    (objId !== '' && delSet.has(`${fLayer}_objid_${objId}`));
+                  if (!isDeleted) {
+                    mergedMap.set(uKey, item);
+                  }
+                });
+
+                deltaData.upserted.forEach((feat: any) => {
+                  const cleanedFeat: GeoJsonFeatureItem = {
+                    ...feat,
+                    properties: cleanShapeProperties(feat.properties || {}),
+                  };
+                  const uKey = getItemUniqueKey(cleanedFeat).toLowerCase().trim();
+                  mergedMap.set(uKey, cleanedFeat);
+                });
+
+                const updatedList = Array.from(mergedMap.values());
+                await setCachedMapFeatures(updatedList);
+                saveLocalSyncVersions({ featuresVersion: resolvedVer, featuresUpdatedAt: serverVersions.featuresUpdatedAt });
+                if (callbacks?.onFeaturesUpdated) callbacks.onFeaturesUpdated(updatedList);
+              } else if (deltaData.status === 'full' && Array.isArray(deltaData.features)) {
+                const fullMap = new Map<string, GeoJsonFeatureItem>();
+                deltaData.features.forEach((feat: any) => {
+                  if (!isDemoFeatureId(feat?.id)) {
+                    const cleanedFeat: GeoJsonFeatureItem = {
+                      ...feat,
+                      properties: cleanShapeProperties(feat.properties || {}),
+                    };
+                    const uKey = getItemUniqueKey(cleanedFeat).toLowerCase().trim();
+                    fullMap.set(uKey, cleanedFeat);
+                  }
+                });
+                const cleaned = Array.from(fullMap.values());
+                await setCachedMapFeatures(cleaned);
+                saveLocalSyncVersions({ featuresVersion: resolvedVer, featuresUpdatedAt: serverVersions.featuresUpdatedAt });
+                if (callbacks?.onFeaturesUpdated) callbacks.onFeaturesUpdated(cleaned);
+              }
+            }
+          } else {
+            // Lần đầu khởi tạo trên thiết bị: tải snapshot toàn bộ
+            const freshFeatures = await loadSharedFeaturesFromFirestore(true);
             saveLocalSyncVersions({ featuresVersion: sFeat, featuresUpdatedAt: serverVersions.featuresUpdatedAt });
-            if (callbacks?.onFeaturesUpdated) callbacks.onFeaturesUpdated(freshFeatures);
+            if (callbacks?.onFeaturesUpdated && Array.isArray(freshFeatures)) {
+              callbacks.onFeaturesUpdated(freshFeatures);
+            }
           }
+        } catch (fErr) {
+          console.warn('[Sync] Cập nhật map_features nền thất bại:', fErr);
         }
-      } catch (fErr) {
-        console.warn('[Sync] Cập nhật map_features nền thất bại:', fErr);
       }
-    }
 
-    // 3. Kiểm tra cấu hình lớp Layer Configs
-    const sConf = Number(serverVersions.configsVersion) || 1;
-    const lConf = Number(localVersions.configsVersion) || 0;
-    if (sConf > lConf || lConf === 0) {
-      try {
-        const res = await fetch('/api/layers/configs');
-        if (res.ok) {
-          const data = await res.json();
-          if (data.layerNames) {
-            await setCachedData(CACHE_KEY_LAYER_CONFIGS, data.layerNames);
-            saveLocalSyncVersions({ configsVersion: sConf, configsUpdatedAt: serverVersions.configsUpdatedAt });
-            if (callbacks?.onConfigsUpdated) callbacks.onConfigsUpdated(data.layerNames);
+      // 3. Kiểm tra cấu hình lớp Layer Configs
+      const sConf = Number(serverVersions.configsVersion) || 1;
+      const lConf = Number(localVersions.configsVersion) || 0;
+      if (sConf !== lConf || lConf === 0) {
+        try {
+          const res = await fetch('/api/layers/configs?fresh=1', { cache: 'no-store' });
+          if (res.ok) {
+            const data = await res.json();
+            if (data.layerNames) {
+              await setCachedData(CACHE_KEY_LAYER_CONFIGS, data.layerNames);
+              saveLocalSyncVersions({ configsVersion: sConf, configsUpdatedAt: serverVersions.configsUpdatedAt });
+              if (callbacks?.onConfigsUpdated) callbacks.onConfigsUpdated(data.layerNames);
+            }
           }
+        } catch (cErr) {
+          console.warn('[Sync] Cập nhật configs nền thất bại:', cErr);
         }
-      } catch (cErr) {
-        console.warn('[Sync] Cập nhật configs nền thất bại:', cErr);
       }
-    }
 
-    // 4. Kiểm tra từ điển bí danh Field Aliases
-    const sAlias = Number(serverVersions.aliasesVersion) || 1;
-    const lAlias = Number(localVersions.aliasesVersion) || 0;
-    if (sAlias > lAlias || lAlias === 0) {
-      try {
-        const res = await fetch('/api/aliases');
-        if (res.ok) {
-          const data = await res.json();
-          if (data.aliases) {
-            await setCachedData(CACHE_KEY_ALIASES, data.aliases);
-            saveLocalSyncVersions({ aliasesVersion: sAlias, aliasesUpdatedAt: serverVersions.aliasesUpdatedAt });
-            if (callbacks?.onAliasesUpdated) callbacks.onAliasesUpdated(data.aliases);
+      // 4. Kiểm tra từ điển bí danh Field Aliases
+      const sAlias = Number(serverVersions.aliasesVersion) || 1;
+      const lAlias = Number(localVersions.aliasesVersion) || 0;
+      if (sAlias !== lAlias || lAlias === 0) {
+        try {
+          const res = await fetch('/api/aliases?fresh=1', { cache: 'no-store' });
+          if (res.ok) {
+            const data = await res.json();
+            if (data && (data.aliases || data.hiddenFields)) {
+              const normalized = {
+                aliases: data.aliases || {},
+                hiddenFields: data.hiddenFields || {},
+              };
+              await setCachedData(CACHE_KEY_ALIASES, normalized);
+              try {
+                localStorage.setItem('gis_field_alias_dictionary', JSON.stringify(normalized.aliases));
+                localStorage.setItem('gis_hidden_fields_dictionary', JSON.stringify(normalized.hiddenFields));
+              } catch (_) {}
+              saveLocalSyncVersions({ aliasesVersion: sAlias, aliasesUpdatedAt: serverVersions.aliasesUpdatedAt });
+              if (callbacks?.onAliasesUpdated) callbacks.onAliasesUpdated(normalized);
+            }
           }
+        } catch (aErr) {
+          console.warn('[Sync] Cập nhật aliases nền thất bại:', aErr);
         }
-      } catch (aErr) {
-        console.warn('[Sync] Cập nhật aliases nền thất bại:', aErr);
       }
+    } catch (err) {
+      console.warn('[Sync] Kiểm tra phiên bản nền gặp lỗi:', err);
+    } finally {
+      syncInFlightPromise = null;
     }
-  } catch (err) {
-    console.warn('[Sync] Kiểm tra phiên bản nền gặp lỗi:', err);
-  }
+  })();
+
+  return syncInFlightPromise;
 }
 
 
@@ -306,6 +348,31 @@ export function getAuthHeaders(): Record<string, string> {
   return headers;
 }
 
+export async function verifyStoredSession(): Promise<{ valid: boolean; unauthorized?: boolean; error?: string }> {
+  const token = getSessionToken();
+  if (!token) {
+    return { valid: false, unauthorized: true, error: 'Thiếu mã phiên đăng nhập' };
+  }
+  try {
+    const res = await fetch('/api/auth/verify', {
+      method: 'GET',
+      headers: getAuthHeaders(),
+    });
+    if (res.status === 401 || res.status === 403) {
+      const data = await res.json().catch(() => ({}));
+      return { valid: false, unauthorized: true, error: data.error || res.statusText };
+    }
+    if (res.ok) {
+      const data = await res.json().catch(() => ({}));
+      return { valid: Boolean(data.valid), unauthorized: data.valid === false };
+    }
+    return { valid: true };
+  } catch (_) {
+    // Do not invalidate local session on transient network failure
+    return { valid: true };
+  }
+}
+
 
 /**
  * Reduce coordinate floating point precision to 6 decimals (~0.1m accuracy)
@@ -405,27 +472,35 @@ function getFromLocalStorage(): GeoJsonFeatureItem[] {
 /**
  * Fetch latest version of a single feature by ID.
  */
-export async function fetchSingleFeatureFromFirestore(featureId: string): Promise<GeoJsonFeatureItem | null> {
-  if (!featureId) return null;
-  const targetIdStr = String(featureId).toLowerCase();
+export async function fetchSingleFeatureFromFirestore(
+  featureId: string,
+  layerId?: string,
+  uniqueKey?: string
+): Promise<GeoJsonFeatureItem | null> {
+  if (!featureId && !uniqueKey) return null;
+  const targetKeyOrId = uniqueKey || featureId;
+  const targetStr = String(targetKeyOrId).toLowerCase();
 
   try {
-    // 1. Try server endpoint
+    // 1. Try server endpoint with layerId & uniqueKey scoping
     try {
-      const res = await fetch(`/api/features/${encodeURIComponent(featureId)}`);
+      const params = new URLSearchParams();
+      if (layerId) params.set('layerId', layerId);
+      if (uniqueKey) params.set('uniqueKey', uniqueKey);
+      const qs = params.toString();
+      const res = await fetch(`/api/features/${encodeURIComponent(featureId || uniqueKey || '')}${qs ? `?${qs}` : ''}`);
       if (res.ok) {
         const item = await res.json();
         if (item && item.id) return item;
       }
     } catch (_) {}
 
-    // 2. Search across shared features and local cache
+    // 2. Search across shared features and local cache (strictly scoped by layerId if provided)
     const allShared = await loadSharedFeaturesFromFirestore();
     const foundInShared = allShared.find(
       (f) =>
-        String(f.id).toLowerCase() === targetIdStr ||
-        (f.code && String(f.code).toLowerCase() === targetIdStr) ||
-        getItemUniqueKey(f).toLowerCase() === targetIdStr
+        getItemUniqueKey(f).toLowerCase() === targetStr ||
+        isFeatureMatch(f, targetKeyOrId, layerId)
     );
 
     if (foundInShared) {
@@ -437,13 +512,21 @@ export async function fetchSingleFeatureFromFirestore(featureId: string): Promis
   return null;
 }
 
+export interface SaveFeatureResult {
+  ok: boolean;
+  status?: number;
+  error?: string;
+}
+
 /**
  * Save or update a single feature without altering layer chunks.
  */
 export async function saveSingleFeatureToFirestore(
   feature: GeoJsonFeatureItem
-): Promise<boolean> {
-  if (!feature) return false;
+): Promise<SaveFeatureResult> {
+  if (!feature) {
+    return { ok: false, status: 400, error: 'Dữ liệu đối tượng không hợp lệ' };
+  }
 
   // 1. Always update LocalStorage cache first
   syncToLocalStorage([feature]);
@@ -467,15 +550,17 @@ export async function saveSingleFeatureToFirestore(
     });
 
     if (res.ok) {
-      return true;
+      return { ok: true, status: res.status };
     }
 
     const data = await res.json().catch(() => ({}));
-    console.warn('[Security Proxy] Không thể lưu đối tượng qua máy chủ:', data.error || res.statusText);
-    return false;
-  } catch (err) {
-    console.warn('Lỗi khi gửi yêu cầu lưu đối tượng:', err);
-    return false;
+    const errorMsg = data.error || res.statusText || `HTTP ${res.status}`;
+    console.warn(`[Security Proxy] Không thể lưu đối tượng qua máy chủ (${res.status}):`, errorMsg);
+    return { ok: false, status: res.status, error: errorMsg };
+  } catch (err: any) {
+    const errorMsg = err?.message || 'Lỗi kết nối mạng';
+    console.warn('Lỗi khi gửi yêu cầu lưu đối tượng:', errorMsg);
+    return { ok: false, error: errorMsg };
   }
 }
 
@@ -567,6 +652,14 @@ export async function saveImportedFeaturesToFirestore(
       }
     }
 
+    // Invalidate server-side feature cache immediately upon successful batch upload
+    try {
+      await fetch('/api/features/invalidate-cache', {
+        method: 'POST',
+        headers: getAuthHeaders(),
+      });
+    } catch (_) {}
+
     return { success: true, count: cleanedFeatures.length };
   } catch (err: any) {
     console.warn('Lưu ý CSDL Firestore (Đã lưu vào bộ nhớ máy):', err?.message || err);
@@ -584,13 +677,20 @@ export async function saveImportedFeaturesToFirestore(
  */
 export async function loadSharedFeaturesFromFirestore(forceFresh = false): Promise<GeoJsonFeatureItem[]> {
   let deletedKeys = new Set<string>();
-  try {
-    const rawDel = localStorage.getItem('gis_deleted_feature_keys');
-    if (rawDel) {
-      const arr = JSON.parse(rawDel);
-      if (Array.isArray(arr)) deletedKeys = new Set(arr.map((k) => String(k).toLowerCase().trim()));
-    }
-  } catch (_) {}
+  if (!forceFresh) {
+    try {
+      const rawDel = localStorage.getItem('gis_deleted_feature_keys');
+      if (rawDel) {
+        const arr = JSON.parse(rawDel);
+        if (Array.isArray(arr)) deletedKeys = new Set(arr.map((k) => String(k).toLowerCase().trim()));
+      }
+    } catch (_) {}
+  } else {
+    // Khi ép buộc làm mới (forceFresh), làm sạch danh sách xóa cũ cục bộ
+    try {
+      localStorage.removeItem('gis_deleted_feature_keys');
+    } catch (_) {}
+  }
 
   // 1. Nếu không yêu cầu ép buộc làm mới (forceFresh), nạp tức thì từ bộ nhớ đệm IndexedDB (0ms)
   if (!forceFresh) {
@@ -603,7 +703,8 @@ export async function loadSharedFeaturesFromFirestore(forceFresh = false): Promi
   try {
     const url = forceFresh ? `/api/features/all?fresh=1&_t=${Date.now()}` : `/api/features/all`;
     const res = await fetch(url, {
-      cache: forceFresh ? 'no-store' : 'default',
+      cache: 'no-store',
+      headers: getAuthHeaders(),
     });
     if (res.ok) {
       const data = await res.json();
@@ -614,11 +715,16 @@ export async function loadSharedFeaturesFromFirestore(forceFresh = false): Promi
 
         data.features.forEach((feat: any) => {
           if (!isDemoFeatureId(feat.id)) {
+            const fLayer = String(feat.layerId || 'default').toLowerCase().trim();
             const uKey = getItemUniqueKey(feat).toLowerCase().trim();
             const fId = String(feat.id || '').toLowerCase().trim();
             const objId = String(feat.properties?.OBJECTID ?? feat.properties?.objectid ?? '').toLowerCase().trim();
+            const isDeleted =
+              deletedKeys.has(uKey) ||
+              (fId !== '' && deletedKeys.has(`${fLayer}_id_${fId}`)) ||
+              (objId !== '' && deletedKeys.has(`${fLayer}_objid_${objId}`));
 
-            if (!deletedKeys.has(uKey) && !deletedKeys.has(fId) && (!objId || !deletedKeys.has(objId))) {
+            if (!isDeleted) {
               feat.properties = cleanShapeProperties(feat.properties || {});
 
               const isBusiness =
@@ -653,6 +759,9 @@ export async function loadSharedFeaturesFromFirestore(forceFresh = false): Promi
 
         const allList = deduplicateFeaturesList(Array.from(itemsMap.values()));
         await setCachedMapFeatures(allList);
+        if (typeof data.version === 'number' && data.version > 0) {
+          saveLocalSyncVersions({ featuresVersion: data.version });
+        }
 
         return allList;
       }
@@ -665,10 +774,15 @@ export async function loadSharedFeaturesFromFirestore(forceFresh = false): Promi
   const localItems = await getCachedMapFeatures();
   const filteredLocal = localItems.filter((item) => {
     if (isDemoFeatureId(item.id)) return false;
+    const fLayer = String(item.layerId || 'default').toLowerCase().trim();
     const uKey = getItemUniqueKey(item).toLowerCase().trim();
     const fId = String(item.id || '').toLowerCase().trim();
     const objId = String(item.properties?.OBJECTID ?? item.properties?.objectid ?? '').toLowerCase().trim();
-    return !deletedKeys.has(uKey) && !deletedKeys.has(fId) && (!objId || !deletedKeys.has(objId));
+    const isDeleted =
+      deletedKeys.has(uKey) ||
+      (fId !== '' && deletedKeys.has(`${fLayer}_id_${fId}`)) ||
+      (objId !== '' && deletedKeys.has(`${fLayer}_objid_${objId}`));
+    return !isDeleted;
   }).map((item) => {
     const isBusiness =
       item.layerId === 'layer5_nghiep_vu' ||
@@ -694,24 +808,39 @@ export async function deleteFeatureFromFirestore(
   const objectId = typeof target === 'object' ? target.objectId : undefined;
   const uniqueKey = typeof target === 'object' ? target.uniqueKey : undefined;
 
+  let effectiveLayerId = layerId;
+  if (!effectiveLayerId && uniqueKey) {
+    const m = uniqueKey.match(/^(.*?)_(objid|id|code)_/i);
+    if (m && m[1]) effectiveLayerId = m[1];
+  }
+  if (!effectiveLayerId && featId) {
+    const m = String(featId).match(/^(.*?)_(objid|id|code)_/i);
+    if (m && m[1]) effectiveLayerId = m[1];
+  }
+
   try {
     const currentLocal = await getCachedMapFeatures();
-    const updatedLocal = currentLocal.filter(
-      (f) =>
-        getItemUniqueKey(f) !== featId &&
-        !isFeatureMatch(f, featId) &&
-        String(f.id) !== String(featId) &&
-        (!uniqueKey || getItemUniqueKey(f) !== uniqueKey)
-    );
+    const updatedLocal = currentLocal.filter((f) => {
+      if (uniqueKey && getItemUniqueKey(f).toLowerCase() === uniqueKey.toLowerCase()) return false;
+      if (isFeatureMatch(f, uniqueKey || featId, effectiveLayerId)) return false;
+      return true;
+    });
     await setCachedMapFeatures(updatedLocal);
 
-    // Save to deleted tombstone in local storage to prevent reappearance
+    // Save layer-qualified tombstones to local storage to prevent reappearance without cross-layer collision
     try {
       const rawDeleted = localStorage.getItem('gis_deleted_feature_keys');
       const deletedList: string[] = rawDeleted ? JSON.parse(rawDeleted) : [];
-      if (featId) deletedList.push(String(featId));
-      if (uniqueKey) deletedList.push(String(uniqueKey));
-      if (objectId !== undefined && objectId !== null) deletedList.push(String(objectId));
+      if (uniqueKey) deletedList.push(String(uniqueKey).toLowerCase());
+      if (effectiveLayerId) {
+        const effLower = effectiveLayerId.toLowerCase().trim();
+        if (featId) deletedList.push(`${effLower}_id_${String(featId).toLowerCase().trim()}`);
+        if (objectId !== undefined && objectId !== null && String(objectId).trim() !== '') {
+          deletedList.push(`${effLower}_objid_${String(objectId).toLowerCase().trim()}`);
+        }
+      } else if (featId) {
+        deletedList.push(String(featId).toLowerCase().trim());
+      }
       localStorage.setItem('gis_deleted_feature_keys', JSON.stringify(Array.from(new Set(deletedList))));
     } catch (_) {}
 
@@ -786,12 +915,16 @@ export async function loadFieldAliasDictionaryFromFirestore(forceRefresh = false
 
   // 2. Thử endpoint cache trên RAM máy chủ (/api/aliases)
   try {
-    const res = await fetch('/api/aliases');
+    const res = await fetch('/api/aliases', { cache: 'no-store' });
     if (res.ok) {
       const data = await res.json();
       if (data && (data.aliases || data.hiddenFields)) {
-        await setCachedData(CACHE_KEY_ALIASES, data);
-        return data;
+        const normalized = {
+          aliases: data.aliases || {},
+          hiddenFields: data.hiddenFields || {},
+        };
+        await setCachedData(CACHE_KEY_ALIASES, normalized);
+        return normalized;
       }
     }
   } catch (_) {}
@@ -847,7 +980,7 @@ export async function loadLayerConfigsFromFirestore(forceRefresh = false): Promi
 
   // 2. Thử endpoint cache trên RAM máy chủ (/api/layers/configs)
   try {
-    const res = await fetch('/api/layers/configs');
+    const res = await fetch('/api/layers/configs', { cache: 'no-store' });
     if (res.ok) {
       const data = await res.json();
       if (data && data.layerNames) {
@@ -907,7 +1040,7 @@ export async function loadRasterLayersFromFirestore(
   const fetchFromServer = async (fresh = false): Promise<RasterLayer[] | null> => {
     try {
       const url = fresh ? '/api/raster-layers?fresh=1' : '/api/raster-layers';
-      const res = await fetch(url);
+      const res = await fetch(url, { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.layers)) {

@@ -7,7 +7,7 @@ import { createServer as createViteServer } from 'vite';
 
 import { adminDb, adminInitError } from './server/firebaseAdmin';
 import { registerAuthRoutes, seedDefaultAdmin, syncRevokedTokens, validateSessionSecretConfig } from './server/auth';
-import { registerSyncRoutes } from './server/sync';
+import { registerSyncRoutes, initSyncRegistryListener } from './server/sync';
 import { registerCommuneRoutes, ensureCommunesIndexInitialized } from './server/communes';
 import { registerFeatureRoutes, ensureFeatureStoreInitialized } from './server/features';
 import { registerRasterRoutes } from './server/rasters';
@@ -20,6 +20,7 @@ validateSessionSecretConfig();
 // Execute initial background tasks
 seedDefaultAdmin();
 syncRevokedTokens();
+initSyncRegistryListener();
 
 async function startServer() {
   const app = express();
@@ -36,9 +37,27 @@ async function startServer() {
     next();
   });
 
-  // Body parser limits up to 100MB to support large GeoJSON, commune boundaries, and dossier uploads
-  app.use(express.json({ limit: '100mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '100mb' }));
+  // Tiered body parser configuration:
+  // 1. Heavy upload routes define their own limits after authentication
+  // 2. All standard API routes are capped at 3MB to protect RAM and Cloud Run resources
+  const HEAVY_PAYLOAD_ROUTES = new Set([
+    '/api/features/batch',
+    '/api/battles/upload-hoso',
+    '/api/communes/batch',
+  ]);
+
+  const standardJsonParser = express.json({ limit: '3mb' });
+  const standardUrlencodedParser = express.urlencoded({ extended: true, limit: '3mb' });
+
+  app.use((req, res, next) => {
+    if (HEAVY_PAYLOAD_ROUTES.has(req.path)) {
+      return next();
+    }
+    standardJsonParser(req, res, (err) => {
+      if (err) return next(err);
+      standardUrlencodedParser(req, res, next);
+    });
+  });
 
   // Status endpoint for Pure Firebase Admin SDK
   app.get('/api/admin/firebase-status', (req, res) => {
@@ -66,7 +85,7 @@ async function startServer() {
     if (err) {
       if (err.type === 'entity.too.large' || err.status === 413) {
         return res.status(413).json({
-          error: 'Kích thước dữ liệu quá lớn (vượt quá giới hạn cho phép 100MB). Vui lòng chia nhỏ tệp để tải lên.',
+          error: 'Kích thước dữ liệu gửi lên quá lớn (vượt quá giới hạn cho phép). Vui lòng kiểm tra dung lượng hoặc chia nhỏ tệp.',
         });
       }
       if (err.type === 'entity.parse.failed' || err instanceof SyntaxError) {

@@ -101,8 +101,8 @@ function isSafePdfUpstream(urlStr: string): boolean {
 }
 
 export function registerBattleRoutes(app: express.Express) {
-  // Upload battle dossier PDF to Server
-  app.post('/api/battles/upload-hoso', express.json({ limit: '100mb' }), requireEditorOrAdmin, async (req, res) => {
+  // Upload battle dossier PDF to Server (Authenticate first, then parse up to 30MB)
+  app.post('/api/battles/upload-hoso', requireEditorOrAdmin, express.json({ limit: '30mb' }), async (req, res) => {
     try {
       const token = getEffectiveGitHubToken();
       if (!token) {
