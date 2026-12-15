@@ -158,7 +158,7 @@ export const MapEditorToolbar: React.FC<MapEditorToolbarProps> = ({
               ? 'bg-purple-600 text-white shadow-xs'
               : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
           }`}
-          title="Đo diện tích đối tượng Polygon"
+          title="Đo đối tượng (Polygon / Polyline)"
         >
           <Target className="w-4 h-4" />
         </button>

@@ -6,7 +6,8 @@ import {
   calculatePolygonArea,
   formatDistance,
   formatArea,
-  extractPolygonLatLngs,
+  extractPolygonRings,
+  extractLineLatLngs,
 } from '../../utils/geoMeasure';
 import { getFeatureName } from './popupHelpers';
 import { MeasureResult } from './MapMeasurePanel';
@@ -45,15 +46,9 @@ export function useMeasureTools(
     setMeasureResult(null);
   }, []);
 
-  // When interaction mode switches away from measurement, clear or keep as appropriate
+  // Clear previous points, overlays, and result whenever interactionMode changes
   useEffect(() => {
-    if (
-      interactionMode !== 'measure_distance' &&
-      interactionMode !== 'measure_area_custom' &&
-      interactionMode !== 'measure_area_feature'
-    ) {
-      handleClearMeasurement();
-    }
+    handleClearMeasurement();
   }, [interactionMode, handleClearMeasurement]);
 
   const handleMeasureMapClick = useCallback((latlng: L.LatLng) => {
@@ -70,6 +65,7 @@ export function useMeasureTools(
         weight: 3.5,
         dashArray: '6, 6',
         opacity: 0.9,
+        interactive: false,
       }).addTo(layer);
 
       pts.forEach((pt, idx) => {
@@ -79,6 +75,7 @@ export function useMeasureTools(
           color: '#4f46e5',
           fillOpacity: 1,
           weight: 2,
+          interactive: false,
         }).addTo(layer);
       });
 
@@ -99,6 +96,7 @@ export function useMeasureTools(
           weight: 2.5,
           dashArray: '6, 6',
           opacity: 0.9,
+          interactive: false,
         }).addTo(layer);
       }
 
@@ -109,6 +107,7 @@ export function useMeasureTools(
           fillOpacity: 0.25,
           weight: 2.5,
           dashArray: '6, 6',
+          interactive: false,
         }).addTo(layer);
 
         const areaSqMeters = calculatePolygonArea(pts);
@@ -134,6 +133,7 @@ export function useMeasureTools(
           color: '#059669',
           fillOpacity: 1,
           weight: 2,
+          interactive: false,
         }).addTo(layer);
       });
     }
@@ -143,45 +143,113 @@ export function useMeasureTools(
     const layer = measureLayerRef.current;
     if (!layer) return;
 
-    layer.clearLayers();
+    const featInfo = getFeatureName(feat);
 
-    const latlngs = extractPolygonLatLngs(feat.coordinates);
-    if (!latlngs || latlngs.length < 3) {
+    if (feat.type === 'LineString' || (feat.type as string) === 'MultiLineString') {
+      layer.clearLayers();
+      const paths = extractLineLatLngs(feat.coordinates);
+      if (paths.length === 0) {
+        setMeasureResult({
+          mode: 'area_feature',
+          valueString: 'Không thể đo chiều dài',
+          subValueString: 'Tọa độ tuyến không hợp lệ',
+          featureName: featInfo.name,
+        });
+        return;
+      }
+
+      let totalMeters = 0;
+      let totalVertices = 0;
+
+      paths.forEach((path) => {
+        totalMeters += calculateLineDistance(path);
+        totalVertices += path.length;
+
+        L.polyline(path, {
+          color: '#9333ea',
+          weight: 4,
+          dashArray: '6, 6',
+          opacity: 0.95,
+          interactive: false,
+        }).addTo(layer);
+
+        path.forEach((pt) => {
+          L.circleMarker(pt, {
+            radius: 4,
+            fillColor: '#ffffff',
+            color: '#9333ea',
+            fillOpacity: 1,
+            weight: 2,
+            interactive: false,
+          }).addTo(layer);
+        });
+      });
+
       setMeasureResult({
         mode: 'area_feature',
-        valueString: 'Không thể tính diện tích',
-        subValueString: 'Tọa độ đối tượng không hợp lệ',
-        featureName: getFeatureName(feat).name,
+        valueString: formatDistance(totalMeters),
+        subValueString: `Chiều dài tuyến (${totalVertices} đỉnh)`,
+        featureName: featInfo.name,
       });
       return;
     }
 
-    L.polygon(latlngs, {
-      color: '#9333ea',
-      fillColor: '#c084fc',
-      fillOpacity: 0.35,
-      weight: 3,
-      dashArray: '6, 6',
-    }).addTo(layer);
+    if (feat.type !== 'Polygon' && feat.type !== 'MultiPolygon') {
+      return;
+    }
 
-    latlngs.forEach((pt) => {
-      L.circleMarker(pt, {
-        radius: 4,
-        fillColor: '#ffffff',
+    layer.clearLayers();
+    const polygons = extractPolygonRings(feat.coordinates);
+    if (polygons.length === 0) {
+      setMeasureResult({
+        mode: 'area_feature',
+        valueString: 'Không thể tính diện tích',
+        subValueString: 'Tọa độ đối tượng không hợp lệ',
+        featureName: featInfo.name,
+      });
+      return;
+    }
+
+    let totalAreaSqMeters = 0;
+    let totalPerimeterMeters = 0;
+
+    polygons.forEach((rings) => {
+      L.polygon(rings, {
         color: '#9333ea',
-        fillOpacity: 1,
-        weight: 2,
+        fillColor: '#c084fc',
+        fillOpacity: 0.35,
+        weight: 3,
+        dashArray: '6, 6',
+        interactive: false,
       }).addTo(layer);
-    });
 
-    const areaSqMeters = calculatePolygonArea(latlngs);
-    const perimeter = latlngs.length > 0 ? calculateLineDistance([...latlngs, latlngs[0]]) : 0;
-    const featInfo = getFeatureName(feat);
+      rings.forEach((ring, ringIdx) => {
+        const ringArea = calculatePolygonArea(ring);
+        totalAreaSqMeters += ringIdx === 0 ? ringArea : -ringArea;
+        if (ring.length > 0) {
+          const isClosed = ring[0].equals(ring[ring.length - 1]);
+          totalPerimeterMeters += isClosed
+            ? calculateLineDistance(ring)
+            : calculateLineDistance([...ring, ring[0]]);
+        }
+
+        ring.forEach((pt) => {
+          L.circleMarker(pt, {
+            radius: 4,
+            fillColor: '#ffffff',
+            color: '#9333ea',
+            fillOpacity: 1,
+            weight: 2,
+            interactive: false,
+          }).addTo(layer);
+        });
+      });
+    });
 
     setMeasureResult({
       mode: 'area_feature',
-      valueString: formatArea(areaSqMeters),
-      subValueString: `Chu vi: ${formatDistance(perimeter)}`,
+      valueString: formatArea(Math.max(0, totalAreaSqMeters)),
+      subValueString: `Chu vi: ${formatDistance(totalPerimeterMeters)}`,
       featureName: featInfo.name,
     });
   }, []);

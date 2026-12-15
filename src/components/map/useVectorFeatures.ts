@@ -38,6 +38,7 @@ interface UseVectorFeaturesProps {
   onCursorMove?: (pos: { lat: number; lng: number } | null) => void;
   onMapRenderedReady?: () => void;
   setOrUpdateMarkPoint: (latlng: L.LatLngExpression) => void;
+  handleMeasureMapClick?: (latlng: L.LatLng) => void;
   handleMeasureFeaturePolygon: (feat: GeoJsonFeatureItem) => void;
   featureClickedRef: React.MutableRefObject<boolean>;
 }
@@ -55,6 +56,7 @@ export function useVectorFeatures({
   onCursorMove,
   onMapRenderedReady,
   setOrUpdateMarkPoint,
+  handleMeasureMapClick,
   handleMeasureFeaturePolygon,
   featureClickedRef,
 }: UseVectorFeaturesProps) {
@@ -91,6 +93,10 @@ export function useVectorFeatures({
   onMapRenderedReadyRef.current = onMapRenderedReady;
   const interactionModeRef = useRef(interactionMode);
   interactionModeRef.current = interactionMode;
+  const handleMeasureMapClickRef = useRef(handleMeasureMapClick);
+  handleMeasureMapClickRef.current = handleMeasureMapClick;
+  const handleMeasureFeaturePolygonRef = useRef(handleMeasureFeaturePolygon);
+  handleMeasureFeaturePolygonRef.current = handleMeasureFeaturePolygon;
 
   // Initialize feature layer container on map
   useEffect(() => {
@@ -259,7 +265,37 @@ export function useVectorFeatures({
             : undefined;
 
         const latlng = layerCenter || e.latlng;
-        if (interactionModeRef.current === 'hand' && typeof (layer as any).openPopup === 'function') {
+        const currentMode = interactionModeRef.current;
+
+        if (currentMode === 'measure_distance' || currentMode === 'measure_area_custom') {
+          if (typeof (layer as any).closePopup === 'function') {
+            (layer as any).closePopup();
+          }
+          const measurePt =
+            e?.latlng || (e?.originalEvent && map ? map.mouseEventToLatLng(e.originalEvent) : latlng);
+          if (measurePt && handleMeasureMapClickRef.current) {
+            handleMeasureMapClickRef.current(measurePt);
+          }
+          return;
+        }
+
+        if (currentMode === 'measure_area_feature') {
+          if (typeof (layer as any).closePopup === 'function') {
+            (layer as any).closePopup();
+            setTimeout(() => (layer as any).closePopup(), 0);
+          }
+          if (
+            currentFeat.type === 'Polygon' ||
+            currentFeat.type === 'MultiPolygon' ||
+            currentFeat.type === 'LineString' ||
+            (currentFeat.type as string) === 'MultiLineString'
+          ) {
+            handleMeasureFeaturePolygonRef.current(currentFeat);
+          }
+          return;
+        }
+
+        if (currentMode === 'hand' && typeof (layer as any).openPopup === 'function') {
           (layer as any).openPopup(latlng);
           if (layerCenter) {
             setOrUpdateMarkPoint(layerCenter);
@@ -275,13 +311,9 @@ export function useVectorFeatures({
         }
 
         featureLayerMapRef.current.forEach((entry, k) => {
-          entry.updateStyle(k === fk, interactionModeRef.current);
+          entry.updateStyle(k === fk, currentMode);
         });
         prevSelectedFeatureIdRef.current = fk;
-
-        if (interactionModeRef.current === 'measure_area_feature') {
-          handleMeasureFeaturePolygon(currentFeat);
-        }
 
         if (onFeatureSelectRef.current) {
           onFeatureSelectRef.current(currentFeat);
@@ -624,10 +656,27 @@ export function useVectorFeatures({
             if (e && e.originalEvent) L.DomEvent.stopPropagation(e.originalEvent);
             else if (e) L.DomEvent.stopPropagation(e);
 
+            const currentMode = interactionModeRef.current;
+            if (currentMode === 'measure_distance' || currentMode === 'measure_area_custom') {
+              pointMarker.closePopup();
+              setTimeout(() => pointMarker.closePopup(), 0);
+              const clickPt = e?.latlng || markerLatLng;
+              if (handleMeasureMapClickRef.current) {
+                handleMeasureMapClickRef.current(clickPt);
+              }
+              return;
+            }
+
+            if (currentMode === 'measure_area_feature') {
+              pointMarker.closePopup();
+              setTimeout(() => pointMarker.closePopup(), 0);
+              return;
+            }
+
             const fk = getItemUniqueKey(feat);
             const currentFeat = featureLayerMapRef.current.get(fk)?.feature || feat;
             featureLayerMapRef.current.forEach((entry, k) => {
-              entry.updateStyle(k === fk, interactionModeRef.current);
+              entry.updateStyle(k === fk, currentMode);
             });
             prevSelectedFeatureIdRef.current = fk;
 
@@ -638,7 +687,7 @@ export function useVectorFeatures({
             if (onCursorMoveRef.current) {
               onCursorMoveRef.current({ lat: markerLatLng.lat, lng: markerLatLng.lng });
             }
-            if (interactionModeRef.current === 'hand') {
+            if (currentMode === 'hand') {
               pointMarker.openPopup(markerLatLng);
               setOrUpdateMarkPoint(markerLatLng);
             } else {
@@ -832,8 +881,26 @@ export function useVectorFeatures({
 
             const fk = getItemUniqueKey(feat);
             const currentFeat = featureLayerMapRef.current.get(fk)?.feature || feat;
+            const currentMode = interactionModeRef.current;
+
+            if (currentMode === 'measure_distance' || currentMode === 'measure_area_custom') {
+              polygon.closePopup();
+              setTimeout(() => polygon.closePopup(), 0);
+              if (e?.latlng && handleMeasureMapClickRef.current) {
+                handleMeasureMapClickRef.current(e.latlng);
+              }
+              return;
+            }
+
+            if (currentMode === 'measure_area_feature') {
+              polygon.closePopup();
+              setTimeout(() => polygon.closePopup(), 0);
+              handleMeasureFeaturePolygonRef.current(currentFeat);
+              return;
+            }
+
             featureLayerMapRef.current.forEach((entry, k) => {
-              entry.updateStyle(k === fk, interactionModeRef.current);
+              entry.updateStyle(k === fk, currentMode);
             });
             prevSelectedFeatureIdRef.current = fk;
 
@@ -847,11 +914,7 @@ export function useVectorFeatures({
               onCursorMoveRef.current({ lat: center.lat, lng: center.lng });
             }
 
-            if (interactionModeRef.current === 'measure_area_feature') {
-              polygon.closePopup();
-              setTimeout(() => polygon.closePopup(), 0);
-              handleMeasureFeaturePolygon(currentFeat);
-            } else if (interactionModeRef.current === 'hand') {
+            if (currentMode === 'hand') {
               const targetPopupLatLng = center || e.latlng;
               polygon.openPopup(targetPopupLatLng);
               if (targetPopupLatLng) {
@@ -995,8 +1058,26 @@ export function useVectorFeatures({
 
             const fk = getItemUniqueKey(feat);
             const currentFeat = featureLayerMapRef.current.get(fk)?.feature || feat;
+            const currentMode = interactionModeRef.current;
+
+            if (currentMode === 'measure_distance' || currentMode === 'measure_area_custom') {
+              polyline.closePopup();
+              setTimeout(() => polyline.closePopup(), 0);
+              if (e?.latlng && handleMeasureMapClickRef.current) {
+                handleMeasureMapClickRef.current(e.latlng);
+              }
+              return;
+            }
+
+            if (currentMode === 'measure_area_feature') {
+              polyline.closePopup();
+              setTimeout(() => polyline.closePopup(), 0);
+              handleMeasureFeaturePolygonRef.current(currentFeat);
+              return;
+            }
+
             featureLayerMapRef.current.forEach((entry, k) => {
-              entry.updateStyle(k === fk, interactionModeRef.current);
+              entry.updateStyle(k === fk, currentMode);
             });
             prevSelectedFeatureIdRef.current = fk;
 
@@ -1009,7 +1090,7 @@ export function useVectorFeatures({
             if (center && onCursorMoveRef.current) {
               onCursorMoveRef.current({ lat: center.lat, lng: center.lng });
             }
-            if (interactionModeRef.current === 'hand') {
+            if (currentMode === 'hand') {
               const targetPopupLatLng = center || e.latlng;
               polyline.openPopup(targetPopupLatLng);
               if (targetPopupLatLng) {

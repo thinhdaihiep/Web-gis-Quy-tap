@@ -160,6 +160,11 @@ export const MapComponent: React.FC<MapProps> = ({
   }, []);
 
   const mode: MapInteractionMode = (interactionMode as MapInteractionMode) || 'hand';
+  const interactionModeRef = useRef<MapInteractionMode>(mode);
+  interactionModeRef.current = mode;
+
+  const onFeatureSelectRef = useRef(onFeatureSelect);
+  onFeatureSelectRef.current = onFeatureSelect;
 
   // Measurement hook
   const {
@@ -168,6 +173,9 @@ export const MapComponent: React.FC<MapProps> = ({
     handleMeasureMapClick,
     handleMeasureFeaturePolygon,
   } = useMeasureTools(mapInstanceRef.current, mode);
+
+  const handleMeasureMapClickRef = useRef(handleMeasureMapClick);
+  handleMeasureMapClickRef.current = handleMeasureMapClick;
 
   // Raster overlays hook
   useRasterOverlays({
@@ -192,6 +200,7 @@ export const MapComponent: React.FC<MapProps> = ({
     onCursorMove,
     onMapRenderedReady,
     setOrUpdateMarkPoint,
+    handleMeasureMapClick,
     handleMeasureFeaturePolygon,
     featureClickedRef,
   });
@@ -320,13 +329,18 @@ export const MapComponent: React.FC<MapProps> = ({
       map.on('click', (e: L.LeafletMouseEvent) => {
         const lat = e.latlng.lat;
         const lng = e.latlng.lng;
+        const currentMode = interactionModeRef.current;
 
         if (onCursorMoveRef.current) {
           onCursorMoveRef.current({ lat, lng });
         }
 
-        if (interactionMode === 'measure_distance' || interactionMode === 'measure_area_custom') {
-          handleMeasureMapClick(e.latlng);
+        if (currentMode === 'measure_distance' || currentMode === 'measure_area_custom') {
+          handleMeasureMapClickRef.current(e.latlng);
+          return;
+        }
+
+        if (currentMode === 'measure_area_feature') {
           return;
         }
 
@@ -335,8 +349,8 @@ export const MapComponent: React.FC<MapProps> = ({
           return;
         }
 
-        if (onFeatureSelect) {
-          onFeatureSelect(null);
+        if (onFeatureSelectRef.current) {
+          onFeatureSelectRef.current(null);
         }
 
         setOrUpdateMarkPoint(e.latlng);
@@ -493,7 +507,13 @@ export const MapComponent: React.FC<MapProps> = ({
   return (
     <div
       className={`relative w-full h-full flex-1 ${
-        interactionMode === 'pointer' ? 'mode-pointer' : interactionMode === 'hand' ? 'mode-hand' : ''
+        interactionMode === 'pointer'
+          ? 'mode-pointer'
+          : interactionMode === 'hand'
+          ? 'mode-hand'
+          : interactionMode?.startsWith('measure_')
+          ? 'mode-measure'
+          : ''
       }`}
     >
       <div ref={mapContainerRef} className="w-full h-full min-h-[500px]" />

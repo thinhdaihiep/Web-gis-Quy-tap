@@ -1,4 +1,5 @@
 import L from 'leaflet';
+import proj4 from 'proj4';
 
 const EARTH_RADIUS = 6378137; // WGS84 radius in meters
 
@@ -69,33 +70,122 @@ export function formatArea(sqMeters: number): string {
   return `${sqMetersFormatted} m²`;
 }
 
+function parseCoordinatesInput(coordinates: any): any {
+  if (coordinates === null || coordinates === undefined) return null;
+  if (typeof coordinates === 'string') {
+    try {
+      return JSON.parse(coordinates);
+    } catch {
+      return null;
+    }
+  }
+  return coordinates;
+}
+
+function toLatLngPoint(pt: any): L.LatLng | null {
+  if (!Array.isArray(pt) || pt.length < 2) return null;
+  const x = Number(pt[0]);
+  const y = Number(pt[1]);
+  if (isNaN(x) || isNaN(y)) return null;
+
+  if (Math.abs(x) > 180 || Math.abs(y) > 90) {
+    try {
+      const [lng, lat] = proj4('EPSG:3405', 'EPSG:4326', [x, y]);
+      if (!isNaN(lat) && !isNaN(lng)) {
+        return L.latLng(lat, lng);
+      }
+    } catch {
+      return null;
+    }
+  }
+  return L.latLng(y, x);
+}
+
+function isCoordPoint(item: any): boolean {
+  return (
+    Array.isArray(item) &&
+    item.length >= 2 &&
+    item[0] !== null &&
+    item[1] !== null &&
+    !Array.isArray(item[0]) &&
+    !isNaN(Number(item[0])) &&
+    !isNaN(Number(item[1]))
+  );
+}
+
+/**
+ * Extract structured polygons (each polygon = array of rings: [outer, ...holes])
+ */
+export function extractPolygonRings(coordinates: any): L.LatLng[][][] {
+  const parsed = parseCoordinatesInput(coordinates);
+  if (!Array.isArray(parsed) || parsed.length === 0) return [];
+
+  // Single flat ring: [[x,y], ...]
+  if (isCoordPoint(parsed[0])) {
+    const ring = parsed.map(toLatLngPoint).filter((p): p is L.LatLng => p !== null);
+    return ring.length >= 3 ? [[ring]] : [];
+  }
+
+  // Polygon: [[[x,y], ...], ...]
+  if (Array.isArray(parsed[0]) && parsed[0].length > 0 && isCoordPoint(parsed[0][0])) {
+    const rings = parsed
+      .map((ringArr: any) =>
+        Array.isArray(ringArr)
+          ? ringArr.map(toLatLngPoint).filter((p): p is L.LatLng => p !== null)
+          : []
+      )
+      .filter((ring: L.LatLng[]) => ring.length >= 3);
+    return rings.length > 0 ? [rings] : [];
+  }
+
+  // MultiPolygon: [[[[x,y], ...], ...], ...]
+  const polygons: L.LatLng[][][] = [];
+  parsed.forEach((polyArr: any) => {
+    if (!Array.isArray(polyArr)) return;
+    const rings = polyArr
+      .map((ringArr: any) =>
+        Array.isArray(ringArr)
+          ? ringArr.map(toLatLngPoint).filter((p): p is L.LatLng => p !== null)
+          : []
+      )
+      .filter((ring: L.LatLng[]) => ring.length >= 3);
+    if (rings.length > 0) {
+      polygons.push(rings);
+    }
+  });
+  return polygons;
+}
+
+/**
+ * Extract structured line paths for LineString or MultiLineString
+ */
+export function extractLineLatLngs(coordinates: any): L.LatLng[][] {
+  const parsed = parseCoordinatesInput(coordinates);
+  if (!Array.isArray(parsed) || parsed.length === 0) return [];
+
+  // LineString: [[x,y], ...]
+  if (isCoordPoint(parsed[0])) {
+    const path = parsed.map(toLatLngPoint).filter((p): p is L.LatLng => p !== null);
+    return path.length >= 2 ? [path] : [];
+  }
+
+  // MultiLineString: [[[x,y], ...], ...]
+  return parsed
+    .map((lineArr: any) =>
+      Array.isArray(lineArr)
+        ? lineArr.map(toLatLngPoint).filter((p): p is L.LatLng => p !== null)
+        : []
+    )
+    .filter((path: L.LatLng[]) => path.length >= 2);
+}
+
 /**
  * Extract LatLng array from GeoJSON geometry coordinates
  */
 export function extractPolygonLatLngs(coordinates: any): L.LatLng[] {
-  const points: L.LatLng[] = [];
-  if (!coordinates) return points;
-
-  const collectRing = (arr: any) => {
-    if (Array.isArray(arr) && arr.length > 0) {
-      if (typeof arr[0] === 'number' && !isNaN(arr[0]) && typeof arr[1] === 'number' && !isNaN(arr[1])) {
-        points.push(L.latLng(arr[1], arr[0]));
-      } else if (arr[0] && Array.isArray(arr[0]) && arr[0].length > 0) {
-        if (typeof arr[0][0] === 'number' && !isNaN(arr[0][0])) {
-          arr.forEach((pt: any) => {
-            if (Array.isArray(pt) && pt.length >= 2 && typeof pt[0] === 'number' && typeof pt[1] === 'number' && !isNaN(pt[0]) && !isNaN(pt[1])) {
-              points.push(L.latLng(pt[1], pt[0]));
-            }
-          });
-        } else {
-          arr.forEach(collectRing);
-        }
-      }
-    }
-  };
-
-  collectRing(coordinates);
-  return points;
+  const polygons = extractPolygonRings(coordinates);
+  if (polygons.length === 0 || polygons[0].length === 0) return [];
+  return polygons[0][0];
 }
 
 /**

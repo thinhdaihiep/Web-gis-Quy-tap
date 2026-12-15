@@ -180,6 +180,15 @@ body,
   cursor: pointer !important;
 }
 
+/* Measure Modes: Keep crosshair cursor over map and vector features */
+.mode-measure .leaflet-container,
+.mode-measure .leaflet-grab,
+.mode-measure .leaflet-interactive,
+.mode-measure .leaflet-marker-icon,
+.mode-measure .point-feature-marker {
+  cursor: crosshair !important;
+}
+
 /* ========================================================
    EDIT MODE (mode-pointer) STRICT CURSOR SPECIFICATION:
    1. Outside map background: default cursor; when dragging map: grabbing.
