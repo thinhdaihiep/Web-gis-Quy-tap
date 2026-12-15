@@ -101,7 +101,145 @@ export function useRasterOverlays({
     const pendingUrls = new Set<string>();
     const failedUrls = new Set<string>();
     let bufferDebounceTimer: any = null;
-    let visibleStatuses: { name: string; state: 'loading' | 'loaded' | 'error'; inViewport?: boolean }[] = [];
+    let activeFilesRefList: Array<{
+      id?: string;
+      url: string;
+      fileName?: string;
+      format?: 'COG' | 'GEOTIFF';
+      opacity?: number;
+      bounds?: any;
+      version?: number;
+    }> = [];
+    let currentLayerName = 'Bản đồ Raster';
+    let currentLayerBoundsFallback: any = null;
+
+    const computeCombinedBoundsFromCache = () => {
+      let combinedBoundsBox: any = null;
+      activeFilesRefList.forEach((f) => {
+        const item = cache.get(f.id || f.url);
+        const b = normalizeBoundsBox(item?.metadata?.bounds || f.bounds);
+        if (b) {
+          if (!combinedBoundsBox) {
+            combinedBoundsBox = { ...b };
+          } else {
+            combinedBoundsBox = {
+              south: Math.min(combinedBoundsBox.south, b.south),
+              west: Math.min(combinedBoundsBox.west, b.west),
+              north: Math.max(combinedBoundsBox.north, b.north),
+              east: Math.max(combinedBoundsBox.east, b.east),
+            };
+          }
+        }
+      });
+      return combinedBoundsBox;
+    };
+
+    const computeAndReportStatus = () => {
+      if (!isActive || isRasterPausedRef.current) return;
+
+      const files = activeFilesRefList;
+      if (files.length === 0) {
+        reportRasterStatus({
+          state: 'idle',
+          message: 'Không có mảnh raster nào trong khu vực đang xem.',
+          activeLayerName: currentLayerName,
+          fileStatuses: [],
+          fileNames: [],
+          loadedCount: 0,
+          failedCount: 0,
+          totalCount: 0,
+        });
+        return;
+      }
+
+      const mapBounds = map.getBounds();
+      const vpBox = {
+        south: mapBounds.getSouth(),
+        west: mapBounds.getWest(),
+        north: mapBounds.getNorth(),
+        east: mapBounds.getEast(),
+      };
+
+      const uniqueNames = new Map<
+        string,
+        { state: 'loading' | 'queued' | 'loaded' | 'error'; inViewport: boolean }
+      >();
+      let loadedCount = 0;
+      let failedCount = 0;
+      let activePendingName: string | undefined;
+
+      files.forEach((f) => {
+        const cacheKey = f.id || f.url;
+        const isLoaded = cache.has(cacheKey);
+        const isFailed = !isLoaded && failedUrls.has(f.url);
+        const isLoading = !isLoaded && !isFailed && pendingUrls.has(f.url);
+
+        if (isLoaded) loadedCount++;
+        if (isFailed) failedCount++;
+
+        const shortName = getShortRasterName(f);
+        if (isLoading && !activePendingName && shortName) {
+          activePendingName = shortName;
+        }
+
+        const resolvedBox = normalizeBoundsBox(cache.get(cacheKey)?.metadata?.bounds || f.bounds);
+        const inView = resolvedBox
+          ? !(
+              resolvedBox.south > vpBox.north ||
+              resolvedBox.north < vpBox.south ||
+              resolvedBox.west > vpBox.east ||
+              resolvedBox.east < vpBox.west
+            )
+          : false;
+
+        if (shortName) {
+          const fileState: 'loading' | 'queued' | 'loaded' | 'error' = isLoaded
+            ? 'loaded'
+            : isFailed
+            ? 'error'
+            : isLoading
+            ? 'loading'
+            : 'queued';
+
+          const existing = uniqueNames.get(shortName);
+          if (!existing) {
+            uniqueNames.set(shortName, { state: fileState, inViewport: inView });
+          } else {
+            const rank: Record<'loading' | 'error' | 'loaded' | 'queued', number> = {
+              loading: 4,
+              error: 3,
+              loaded: 2,
+              queued: 1,
+            };
+            if (rank[fileState] > rank[existing.state]) {
+              existing.state = fileState;
+            }
+            if (inView) existing.inViewport = true;
+          }
+        }
+      });
+
+      const visibleStatuses = Array.from(uniqueNames.entries())
+        .map(([name, data]) => ({ name, state: data.state, inViewport: data.inViewport }))
+        .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+
+      const isDone = loadedCount + failedCount >= files.length;
+      const combinedBoundsBox = computeCombinedBoundsFromCache() || normalizeBoundsBox(currentLayerBoundsFallback);
+
+      reportRasterStatus({
+        state: isDone ? (loadedCount > 0 ? 'loaded' : 'error') : 'loading',
+        progress: Math.round((loadedCount / files.length) * 100) || 0,
+        message: `${loadedCount}/${files.length}`,
+        loadedCount,
+        failedCount,
+        totalCount: files.length,
+        activeLayerName: currentLayerName,
+        bounds: combinedBoundsBox,
+        fileNames: visibleStatuses.map((fs) => fs.name),
+        fileStatuses: visibleStatuses,
+        currentLoadingName: activePendingName,
+      });
+    };
 
     const evaluateRasters = (isInstantOnly: boolean = false) => {
       if (!isActive) return;
@@ -109,6 +247,7 @@ export function useRasterOverlays({
       updatePaneVisibility();
 
       if (!rasterLayers || rasterLayers.length === 0) {
+        activeFilesRefList = [];
         rasterGroup.clearLayers();
         reportRasterStatus({ state: 'idle' });
         return;
@@ -123,14 +262,15 @@ export function useRasterOverlays({
       });
 
       const activeLayer = targetLayers.length > 0 ? targetLayers[0] : null;
-      const activeLayerName = activeLayer?.name || 'Bản đồ Raster';
+      currentLayerName = activeLayer?.name || 'Bản đồ Raster';
+      currentLayerBoundsFallback = activeLayer?.bounds || null;
 
       if (isRasterPausedRef.current) {
         rasterGroup.clearLayers();
         reportRasterStatus({
           state: 'loading',
           message: 'Đang tạm dừng tải raster để cập nhật chỉ mục Bounding Box...',
-          activeLayerName,
+          activeLayerName: currentLayerName,
           fileStatuses: [],
           fileNames: [],
           loadedCount: 0,
@@ -139,7 +279,7 @@ export function useRasterOverlays({
         return;
       }
 
-      let allFilesToProcess: Array<{
+      const allFilesToProcess: Array<{
         id?: string;
         url: string;
         fileName?: string;
@@ -169,7 +309,8 @@ export function useRasterOverlays({
       const currentCenter = map.getCenter();
 
       const getDistanceToCenter = (f: any) => {
-        const box = normalizeBoundsBox(f.bounds);
+        const cacheKey = f.id || f.url;
+        const box = normalizeBoundsBox(f.bounds || cache.get(cacheKey)?.metadata?.bounds);
         if (!box) return Infinity;
 
         const dLat = Math.max(0, box.south - currentCenter.lat, currentCenter.lat - box.north);
@@ -187,25 +328,13 @@ export function useRasterOverlays({
         return distanceToEdge;
       };
 
-      let activeFiles = [...allFilesToProcess];
-
-      if (activeFiles.length > 9) {
-        activeFiles.sort((a, b) => getDistanceToCenter(a) - getDistanceToCenter(b));
-        activeFiles = activeFiles.slice(0, 9);
-      }
+      const sortedFiles = [...allFilesToProcess].sort((a, b) => getDistanceToCenter(a) - getDistanceToCenter(b));
+      const activeFiles = sortedFiles.slice(0, 9);
+      activeFilesRefList = activeFiles;
 
       if (activeFiles.length === 0) {
         rasterGroup.clearLayers();
-        visibleStatuses = [];
-        reportRasterStatus({
-          state: 'idle',
-          message: 'Không có mảnh raster nào trong khu vực đang xem.',
-          activeLayerName,
-          fileStatuses: [],
-          fileNames: [],
-          loadedCount: 0,
-          totalCount: 0,
-        });
+        computeAndReportStatus();
         return;
       }
 
@@ -242,9 +371,6 @@ export function useRasterOverlays({
         }
       });
 
-      let loadedCount = 0;
-      let combinedBoundsBox: any = null;
-
       const mapBounds = map.getBounds();
       const currentViewportBox = {
         south: mapBounds.getSouth(),
@@ -266,80 +392,10 @@ export function useRasterOverlays({
           if (!rasterGroup.hasLayer(cachedItem.layer)) {
             rasterGroup.addLayer(cachedItem.layer);
           }
-          if (cachedItem.metadata?.bounds) {
-            if (!combinedBoundsBox) {
-              combinedBoundsBox = { ...cachedItem.metadata.bounds };
-            } else {
-              combinedBoundsBox = {
-                south: Math.min(combinedBoundsBox.south, cachedItem.metadata.bounds.south),
-                west: Math.min(combinedBoundsBox.west, cachedItem.metadata.bounds.west),
-                north: Math.max(combinedBoundsBox.north, cachedItem.metadata.bounds.north),
-                east: Math.max(combinedBoundsBox.east, cachedItem.metadata.bounds.east),
-              };
-            }
-          }
-          loadedCount++;
         }
       });
 
-      const getVisibleFileStatuses = () => {
-        const inViewportUrls = new Set(
-          allFilesToProcess
-            .filter((f) => {
-              const b = normalizeBoundsBox(f.bounds);
-              if (!b) return true;
-              return !(
-                b.south > currentViewportBox.north ||
-                b.north < currentViewportBox.south ||
-                b.west > currentViewportBox.east ||
-                b.east < currentViewportBox.west
-              );
-            })
-            .map((f) => f.url)
-        );
-
-        const uniqueNames = new Map<string, { state: 'loading' | 'loaded' | 'error'; inViewport: boolean }>();
-        allFilesToProcess.forEach((f) => {
-          const name = getShortRasterName(f);
-          if (name) {
-            const isLoaded = cache.has(f.id || f.url);
-            const isFailed = failedUrls.has(f.url);
-            const inView = inViewportUrls.has(f.url);
-            const fileState: 'loading' | 'loaded' | 'error' = isLoaded ? 'loaded' : isFailed ? 'error' : 'loading';
-            const existing = uniqueNames.get(name);
-            if (!existing) {
-              uniqueNames.set(name, { state: fileState, inViewport: inView });
-            } else {
-              if (existing.state !== 'loaded') existing.state = fileState;
-              if (inView) existing.inViewport = true;
-            }
-          }
-        });
-
-        return Array.from(uniqueNames.entries())
-          .map(([name, data]) => ({ name, state: data.state, inViewport: data.inViewport }))
-          .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
-      };
-
-      visibleStatuses = getVisibleFileStatuses();
-      const fileNames = visibleStatuses.map((fs) => fs.name);
-      const isInitialDone = loadedCount >= activeFiles.length;
-
-      const currentlyPendingFile = activeFiles.find((f) => pendingUrls.has(f.url));
-      const activePendingName = currentlyPendingFile ? getShortRasterName(currentlyPendingFile) : undefined;
-
-      reportRasterStatus({
-        state: isInitialDone ? 'loaded' : 'loading',
-        progress: Math.round((loadedCount / activeFiles.length) * 100) || 0,
-        message: `${loadedCount}/${activeFiles.length}`,
-        loadedCount,
-        totalCount: activeFiles.length,
-        activeLayerName,
-        bounds: combinedBoundsBox,
-        fileNames,
-        fileStatuses: visibleStatuses,
-        currentLoadingName: activePendingName,
-      });
+      computeAndReportStatus();
 
       if (isInstantOnly) {
         return;
@@ -352,32 +408,22 @@ export function useRasterOverlays({
         }
 
         pendingUrls.add(file.url);
-        const shortName = getShortRasterName(file);
-        if (shortName) {
-          visibleStatuses = visibleStatuses.map((item) =>
-            item.name === shortName ? { ...item, state: 'loading' } : item
-          );
-          reportRasterStatus({
-            state: 'loading',
-            progress: Math.round((loadedCount / activeFiles.length) * 100) || 0,
-            message: `${loadedCount}/${activeFiles.length}`,
-            loadedCount,
-            failedCount: failedUrls.size,
-            totalCount: activeFiles.length,
-            activeLayerName,
-            bounds: combinedBoundsBox,
-            fileNames: visibleStatuses.map((fs) => fs.name),
-            fileStatuses: visibleStatuses,
-            currentLoadingName: shortName,
-          });
-        }
+        computeAndReportStatus();
 
         try {
+          const latestBounds = map.getBounds();
+          const latestViewportBox = {
+            south: latestBounds.getSouth(),
+            west: latestBounds.getWest(),
+            north: latestBounds.getNorth(),
+            east: latestBounds.getEast(),
+          };
+
           const { layer: geoRasterLayer, metadata } = await createLeafletGeoRasterLayer(file.url, {
             opacity: file.opacity ?? 1.0,
             resolution: 256,
             pane: 'rasterPane',
-            viewport: currentViewportBox,
+            viewport: latestViewportBox,
             fileId: file.id,
             version: file.version || 1,
           });
@@ -390,90 +436,27 @@ export function useRasterOverlays({
               boundsStr: JSON.stringify(file.bounds || null),
               url: file.url,
             });
-            if (!rasterGroup.hasLayer(geoRasterLayer)) {
+            const stillInActive = activeFilesRefList.some((af) => (af.id || af.url) === cacheKey);
+            if (stillInActive && !rasterGroup.hasLayer(geoRasterLayer)) {
               rasterGroup.addLayer(geoRasterLayer);
             }
-
-            if (metadata.bounds) {
-              if (!combinedBoundsBox) {
-                combinedBoundsBox = { ...metadata.bounds };
-              } else {
-                combinedBoundsBox = {
-                  south: Math.min(combinedBoundsBox.south, metadata.bounds.south),
-                  west: Math.min(combinedBoundsBox.west, metadata.bounds.west),
-                  north: Math.max(combinedBoundsBox.north, metadata.bounds.north),
-                  east: Math.max(combinedBoundsBox.east, metadata.bounds.east),
-                };
-              }
-            }
-
-            loadedCount++;
-
-            const shortName = getShortRasterName(file);
-            if (shortName) {
-              visibleStatuses = visibleStatuses.map((item) =>
-                item.name === shortName ? { ...item, state: 'loaded' } : item
-              );
-            }
-
-            const updatedNames = visibleStatuses.map((fs) => fs.name);
-            const isDone = loadedCount + failedUrls.size >= activeFiles.length;
-
-            reportRasterStatus({
-              state: isDone ? (loadedCount > 0 ? 'loaded' : 'error') : 'loading',
-              progress: Math.round((loadedCount / activeFiles.length) * 100),
-              message: `${loadedCount}/${activeFiles.length}`,
-              loadedCount,
-              failedCount: failedUrls.size,
-              totalCount: activeFiles.length,
-              activeLayerName,
-              bounds: combinedBoundsBox,
-              fileNames: updatedNames,
-              fileStatuses: visibleStatuses,
-              currentLoadingName: undefined,
-            });
           }
         } catch (e: any) {
           console.warn('Không thể nạp file raster COG:', file.fileName || file.url, e?.message || e);
           removeCachedRaster(file.url).catch(() => {});
           failedUrls.add(file.url);
-          const shortName = getShortRasterName(file);
-          if (shortName) {
-            visibleStatuses = visibleStatuses.map((item) =>
-              item.name === shortName ? { ...item, state: 'error' } : item
-            );
-          }
-          const updatedNames = visibleStatuses.map((fs) => fs.name);
-          const isDone = loadedCount + failedUrls.size >= activeFiles.length;
-          const preservedBounds =
-            combinedBoundsBox ||
-            normalizeBoundsBox(targetLayers[0]?.bounds) ||
-            normalizeBoundsBox(file.bounds);
-
-          reportRasterStatus({
-            state: isDone ? (loadedCount > 0 ? 'loaded' : 'error') : 'loading',
-            progress: Math.round((loadedCount / activeFiles.length) * 100),
-            message: `${loadedCount}/${activeFiles.length}`,
-            loadedCount,
-            failedCount: failedUrls.size,
-            totalCount: activeFiles.length,
-            activeLayerName,
-            bounds: preservedBounds,
-            fileNames: updatedNames,
-            fileStatuses: visibleStatuses,
-            currentLoadingName: undefined,
-          });
         } finally {
           pendingUrls.delete(file.url);
+          computeAndReportStatus();
         }
       };
 
-      const pendingFiles = activeFiles.filter((f) => f.url && !cache.has(f.id || f.url));
+      const pendingFiles = activeFiles.filter((f) => f.url && !cache.has(f.id || f.url) && !failedUrls.has(f.url));
       if (pendingFiles.length > 0) {
         const inViewportUrls = new Set(
           activeFiles
             .filter((f) => {
-              const b = normalizeBoundsBox(f.bounds);
+              const b = normalizeBoundsBox(f.bounds || cache.get(f.id || f.url)?.metadata?.bounds);
               if (!b) return true;
               return !(
                 b.south > currentViewportBox.north ||
@@ -504,7 +487,7 @@ export function useRasterOverlays({
               if (!isActive || idx >= pendingFiles.length) return;
               const file = pendingFiles[idx++];
               const cacheKey = file ? file.id || file.url : '';
-              if (file && file.url && !cache.has(cacheKey) && !pendingUrls.has(file.url)) {
+              if (file && file.url && !cache.has(cacheKey) && !pendingUrls.has(file.url) && !failedUrls.has(file.url)) {
                 await new Promise((res) => setTimeout(res, 60));
                 await loadSingleRaster(file);
               }
@@ -632,6 +615,8 @@ export function useRasterOverlays({
       map.off('zoom', handleMapMoveInstant);
       map.off('moveend', debouncedEvaluateRasters);
       map.off('zoomend', debouncedEvaluateRasters);
+      map.off('zoom', updatePaneVisibility);
+      map.off('zoomend', updatePaneVisibility);
     };
   }, [map, rasterLayers, activeRasterLayerId, isRasterVisible, currentRole, reportRasterStatus]);
 

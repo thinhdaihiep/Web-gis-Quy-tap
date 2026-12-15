@@ -28,8 +28,6 @@ export const RasterToast: React.FC<RasterToastProps> = ({
   activeRasterLayerId,
   onRetryFailed,
 }) => {
-  if (!show || data.state === 'idle') return null;
-
   const resolvedContainingFileName = useMemo(() => {
     if (containingRasterFileName !== undefined) return containingRasterFileName;
     if (activeMarkpoint && activeRasterLayerId && rasterLayers) {
@@ -49,18 +47,14 @@ export const RasterToast: React.FC<RasterToastProps> = ({
     return null;
   }, [containingRasterFileName, activeMarkpoint, activeRasterLayerId, rasterLayers]);
 
+  if (!show || data.state === 'idle') return null;
+
   const isOverallLoading =
     data.state === 'loading' &&
     (data.totalCount ?? 0) > 0 &&
     ((data.loadedCount ?? 0) + (data.failedCount ?? 0)) < (data.totalCount ?? 0);
 
-  const currentLoadingName = isOverallLoading ? data.currentLoadingName : undefined;
   const visibleFileStatuses = data.fileStatuses || [];
-
-  const filteredVisibleStatuses = visibleFileStatuses.filter(
-    (fs) => !(currentLoadingName && fs.name === currentLoadingName && fs.state !== 'loaded')
-  );
-
   const hasFailedFiles = (data.failedCount ?? 0) > 0;
   const isFinishedWithErrors = !isOverallLoading && hasFailedFiles;
   const displayTitle = visibleFileStatuses.map((fs) => fs.name).join(', ');
@@ -75,80 +69,75 @@ export const RasterToast: React.FC<RasterToastProps> = ({
 
   let unifiedStatusIcon: React.ReactNode = null;
   if (isOverallLoading) {
-    unifiedStatusIcon = <Loader2 className="w-3.5 h-3.5 text-blue-600 animate-spin shrink-0" />;
+    unifiedStatusIcon = <Loader2 className="w-3.5 h-3.5 text-orange-500 animate-spin shrink-0" />;
   } else if (hasFailedFiles) {
-    unifiedStatusIcon = <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />;
+    unifiedStatusIcon = <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />;
   } else {
     unifiedStatusIcon = <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />;
   }
 
   return (
     <div
-      className="absolute bottom-0 left-0 z-[1000] pointer-events-auto bg-white/90 backdrop-blur-[3px] text-slate-700 text-[11px] px-2.5 py-1 flex items-center gap-2 rounded-tr-md border-t border-r border-slate-200/80 shadow-xs max-w-[360px] sm:max-w-[480px]"
+      className="absolute bottom-0 left-0 z-[1000] pointer-events-auto bg-white/92 backdrop-blur-[3px] text-slate-700 text-[11px] px-2.5 py-1 flex items-center gap-2 rounded-tr-md border-t border-r border-slate-200/80 shadow-xs max-w-[90vw] sm:max-w-[680px]"
       title={displayTitle}
     >
       {unifiedStatusIcon}
 
-      <span className="font-medium truncate whitespace-nowrap overflow-hidden flex items-center gap-1.5">
+      <div className="font-medium flex flex-wrap items-center gap-x-1 gap-y-0.5 min-w-0">
         {data.message && data.message.includes('tạm dừng') ? (
-          <span className="text-amber-600 font-semibold inline-flex items-center">
+          <span className="text-orange-600 font-semibold inline-flex items-center">
             {data.message}
           </span>
-        ) : filteredVisibleStatuses.length > 0 ? (
-          filteredVisibleStatuses.map((fs, idx) => {
-            let statusClasses = 'text-amber-600 font-semibold inline-flex items-center';
-            let dotColor = 'bg-amber-600';
+        ) : visibleFileStatuses.length > 0 ? (
+          visibleFileStatuses.map((fs, idx) => {
+            let textColor = 'text-slate-400';
+            let dotColor = 'bg-slate-400';
+            let inViewStyle = 'bg-slate-100/80 border-slate-200';
 
             if (fs.state === 'loaded') {
-              statusClasses = 'text-emerald-600 font-semibold inline-flex items-center';
+              textColor = 'text-emerald-600';
               dotColor = 'bg-emerald-600';
+              inViewStyle = 'bg-emerald-50/90 border-emerald-200';
+            } else if (fs.state === 'loading') {
+              textColor = 'text-orange-600';
+              dotColor = 'bg-orange-600';
+              inViewStyle = 'bg-orange-50/95 border-orange-300';
             } else if (fs.state === 'error') {
-              statusClasses = 'text-amber-600 font-semibold inline-flex items-center';
-              dotColor = 'bg-amber-600';
+              textColor = 'text-red-600';
+              dotColor = 'bg-red-600';
+              inViewStyle = 'bg-red-50/90 border-red-200';
             }
 
             const isContainingMarkpoint =
-              resolvedContainingFileName &&
+              Boolean(resolvedContainingFileName) &&
               normalizeRasterName(fs.name) === resolvedContainingFileName;
 
+            const isInViewport = fs.inViewport === true;
+            const statusClasses = isInViewport
+              ? `${textColor} ${inViewStyle} border rounded-[3px] px-1 py-0 font-bold inline-flex items-center`
+              : `${textColor} opacity-65 font-medium inline-flex items-center`;
+
             return (
-              <span key={idx} className="inline-flex items-center">
+              <span key={fs.name || idx} className="inline-flex items-center">
                 <span className={statusClasses}>
                   {isContainingMarkpoint && (
                     <span className={`w-1.5 h-1.5 rounded-full ${dotColor} shrink-0 mr-1`} />
                   )}
                   {fs.name}
                 </span>
-                {idx < filteredVisibleStatuses.length - 1 ? (
-                  <span className="text-slate-300 ml-1.5 mr-0.5">|</span>
-                ) : (
-                  ''
-                )}
+                {idx < visibleFileStatuses.length - 1 ? (
+                  <span className="text-slate-300 ml-1">|</span>
+                ) : null}
               </span>
             );
           })
-        ) : visibleFileStatuses.length > 0 && currentLoadingName ? null : (
+        ) : (
           <span className="text-slate-400 font-medium flex items-center">Không có ảnh</span>
         )}
-      </span>
-
-      {isOverallLoading && currentLoadingName && (
-        <div
-          className={`flex items-center gap-1.5 ${
-            filteredVisibleStatuses.length > 0 ? 'pl-2 border-l border-slate-200' : ''
-          }`}
-        >
-          <span
-            className="text-amber-600 font-bold text-[11px] truncate max-w-[150px] sm:max-w-[200px] inline-flex items-center"
-            title={`Đang tải: ${currentLoadingName}`}
-          >
-            <span className="truncate">{currentLoadingName}</span>
-          </span>
-        </div>
-      )}
+      </div>
 
       {isFinishedWithErrors && (
-        <div className="flex items-center gap-1.5 pl-2 border-l border-slate-200">
+        <div className="flex items-center gap-1.5 pl-2 border-l border-slate-200 shrink-0">
           <button
             type="button"
             onClick={handleRetry}

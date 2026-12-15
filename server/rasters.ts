@@ -12,12 +12,82 @@ import { bumpSyncVersion, onSyncVersionChanged } from './sync';
 
 // Server-side cache directory for downloaded raster files
 export const RASTER_CACHE_DIR = path.join('/tmp', 'raster_cache');
+export const MAX_RASTER_CACHE_BYTES = 256 * 1024 * 1024; // 256 MB total cache limit in /tmp
+export const MAX_SINGLE_RASTER_FILE_BYTES = 50 * 1024 * 1024; // 50 MB max per cached raster file
+const STALE_TEMP_FILE_AGE_MS = 5 * 60 * 1000; // 5 minutes
+
 try {
   if (!fs.existsSync(RASTER_CACHE_DIR)) {
     fs.mkdirSync(RASTER_CACHE_DIR, { recursive: true });
   }
 } catch (err) {
   console.warn('Could not initialize /tmp/raster_cache:', err);
+}
+
+export function touchRasterCacheFile(filePath: string, currentMtimeMs?: number) {
+  try {
+    const nowMs = Date.now();
+    if (currentMtimeMs && nowMs - currentMtimeMs < 60000) {
+      return;
+    }
+    const now = new Date(nowMs);
+    fs.utimesSync(filePath, now, now);
+  } catch (_) {}
+}
+
+export function enforceRasterCacheQuota(excludePath?: string, incomingBytes = 0) {
+  try {
+    if (!fs.existsSync(RASTER_CACHE_DIR)) return;
+    const nowMs = Date.now();
+    const entries = fs.readdirSync(RASTER_CACHE_DIR);
+    const cachedFiles: Array<{ filePath: string; size: number; lastUsedMs: number }> = [];
+    let totalBytes = 0;
+
+    for (const name of entries) {
+      const fullPath = path.join(RASTER_CACHE_DIR, name);
+      try {
+        const st = fs.statSync(fullPath);
+        if (!st.isFile()) continue;
+
+        if (name.endsWith('.tmp')) {
+          if (fullPath !== excludePath && nowMs - st.mtimeMs > STALE_TEMP_FILE_AGE_MS) {
+            fs.unlinkSync(fullPath);
+          }
+          continue;
+        }
+
+        if (name.endsWith('.tif')) {
+          totalBytes += st.size;
+          cachedFiles.push({
+            filePath: fullPath,
+            size: st.size,
+            lastUsedMs: Math.max(st.atimeMs || 0, st.mtimeMs || 0),
+          });
+        }
+      } catch (_) {}
+    }
+
+    if (totalBytes + incomingBytes <= MAX_RASTER_CACHE_BYTES) {
+      return;
+    }
+
+    cachedFiles.sort((a, b) => a.lastUsedMs - b.lastUsedMs);
+
+    for (const item of cachedFiles) {
+      if (totalBytes + incomingBytes <= MAX_RASTER_CACHE_BYTES) {
+        break;
+      }
+      if (excludePath && item.filePath === excludePath) {
+        continue;
+      }
+      try {
+        fs.unlinkSync(item.filePath);
+        totalBytes -= item.size;
+      } catch (_) {}
+    }
+  } catch (err) {
+    console.warn('Could not enforce raster cache quota:', err);
+  }
 }
 
 // Register projection definitions
@@ -503,6 +573,8 @@ export function registerRasterRoutes(app: express.Express) {
               return res.status(200).end();
             }
 
+            touchRasterCacheFile(cachedFilePath, stats.mtimeMs);
+
             if (req.headers.range) {
               const range = req.headers.range;
               const parts = range.replace(/bytes=/, '').split('-');
@@ -626,8 +698,16 @@ export function registerRasterRoutes(app: express.Express) {
 
       let fileWriteStream: fs.WriteStream | null = null;
       let tempFilePath = '';
+      let writtenBytes = 0;
+      let cacheWriteAborted = false;
 
-      if (upstreamRes.status === 200 && !req.headers.range) {
+      const parsedContentLength = contentLength ? parseInt(contentLength, 10) : 0;
+      const shouldCacheToDisk =
+        upstreamRes.status === 200 &&
+        !req.headers.range &&
+        (isNaN(parsedContentLength) || parsedContentLength <= 0 || parsedContentLength <= MAX_SINGLE_RASTER_FILE_BYTES);
+
+      if (shouldCacheToDisk) {
         tempFilePath = `${cachedFilePath}.${Date.now()}.tmp`;
         try {
           fileWriteStream = fs.createWriteStream(tempFilePath);
@@ -646,30 +726,51 @@ export function registerRasterRoutes(app: express.Express) {
       if (fileWriteStream) {
         const ws = fileWriteStream;
         stream.on('data', (chunk) => {
-          if (!ws.destroyed && !ws.closed && !isCompleted) {
-            try {
-              ws.write(chunk);
-            } catch (_) {}
+          if (cacheWriteAborted || ws.destroyed || ws.closed || isCompleted) {
+            return;
           }
+          writtenBytes += chunk.length;
+          if (writtenBytes > MAX_SINGLE_RASTER_FILE_BYTES) {
+            cacheWriteAborted = true;
+            try {
+              ws.removeAllListeners();
+              ws.on('error', () => {});
+              ws.destroy();
+            } catch (_) {}
+            try {
+              if (tempFilePath && fs.existsSync(tempFilePath)) {
+                fs.unlinkSync(tempFilePath);
+              }
+            } catch (_) {}
+            return;
+          }
+          try {
+            ws.write(chunk);
+          } catch (_) {}
         });
 
         stream.on('end', () => {
           isStreamFinished = true;
+          if (cacheWriteAborted) {
+            return;
+          }
           if (!ws.destroyed && !ws.closed) {
             ws.end(() => {
               isCompleted = true;
               try {
                 if (fs.existsSync(tempFilePath)) {
                   const stats = fs.statSync(tempFilePath);
-                  if (stats.size > 1024) {
+                  if (stats.size > 1024 && stats.size <= MAX_SINGLE_RASTER_FILE_BYTES) {
                     const fd = fs.openSync(tempFilePath, 'r');
                     const head = Buffer.alloc(2);
                     fs.readSync(fd, head, 0, 2, 0);
                     fs.closeSync(fd);
                     const isTiff = (head[0] === 0x49 && head[1] === 0x49) || (head[0] === 0x4D && head[1] === 0x4D);
                     if (isTiff) {
+                      enforceRasterCacheQuota(cachedFilePath, stats.size);
                       fs.renameSync(tempFilePath, cachedFilePath);
-                      console.log('Raster cached to server disk:', cachedFilePath);
+                      touchRasterCacheFile(cachedFilePath);
+                      console.log(`Raster cached to server disk (${(stats.size / (1024 * 1024)).toFixed(2)} MB):`, cachedFilePath);
                     } else {
                       fs.unlinkSync(tempFilePath);
                     }

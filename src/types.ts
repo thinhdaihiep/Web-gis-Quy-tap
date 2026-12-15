@@ -116,7 +116,7 @@ export interface RasterLoadingStatus {
   bounds?: LatLngBoundsBox | null;
   error?: string;
   fileNames?: string[];
-  fileStatuses?: { name: string; state: 'loading' | 'loaded' | 'error'; inViewport?: boolean }[];
+  fileStatuses?: { name: string; state: 'loading' | 'queued' | 'loaded' | 'error'; inViewport?: boolean }[];
   failedCount?: number;
   currentLoadingName?: string;
 }
